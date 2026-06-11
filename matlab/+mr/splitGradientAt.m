@@ -1,16 +1,131 @@
 function [varargout] = splitGradientAt(grad, timepoint, varargin)
-%SplitGradient Splits a trapezoidal gradient into two extended trapezoids
-%(currently shaped gradients) defined by the cut line.
+%splitGradientAt Split a gradient event at a given time point into two parts.
 %
-%   [grads] = splitGradient(grad) 
-%   Returns the two gradient parts by cutting the original 'grad' at the 
-%   'timepoint' . For the input type 'trapezoid' the results are trtyurned 
-%   as extended trapezoids, for 'arb' as arbitrary gradient objects. The
-%    delays in the individual gradient events are adapted such that
-%   addGradients(...) produces an gradient equivalent to 'grad'.
+%   PURPOSE
+%     Cut a gradient event into two gradient events at the given time
+%     point, with the delays of the parts adapted such that recombining
+%     them with mr.addGradients produces a gradient equivalent to the
+%     original. Trapezoid and extended-trapezoid inputs are returned as
+%     extended trapezoids; arbitrary-gradient inputs are returned as
+%     arbitrary gradients. The returned structs are consumed by
+%     mr.Sequence/addBlock; the typical use is to split a gradient at a
+%     block boundary, e.g. to overlap an EPI phase-encoding blip with the
+%     readout plateau or to separate a slice-selection gradient from its
+%     spoiler extension.
 %
-%   See also  splitGradient makeExtendedTrapezoid makeTrapezoid
-%             Sequence.addBlock  mr.opts  
+%   SIGNATURES
+%     [g1, g2] = mr.splitGradientAt(grad, timepoint)          % uses mr.opts() defaults
+%     [g1, g2] = mr.splitGradientAt(grad, timepoint, system)  % system as 3rd positional arg
+%     [g1, g2] = mr.splitGradientAt(grad, timepoint, 'system', system)  % name/value
+%     grads    = mr.splitGradientAt(grad, timepoint, ...)     % 1x2 struct array [g1 g2]
+%
+%     'timepoint' is measured from the start of the gradient event
+%     including its delay and is rounded to the nearest multiple of
+%     system.gradRasterTime. The delays of the returned parts are set
+%     such that g2 starts where g1 ends (mr.calcDuration(g1) ==
+%     g2.delay); when the parts go into different blocks, adjust the
+%     delays manually.
+%
+%   INPUTS
+%     grad       [required]  struct, gradient event to split: trapezoid
+%                            (type 'trap', from mr.makeTrapezoid) or
+%                            extended trapezoid / arbitrary gradient
+%                            (type 'grad', from mr.makeExtendedTrapezoid
+%                            or mr.makeArbitraryGrad). Must not carry an
+%                            'id' field, i.e. must not yet be registered
+%                            with a sequence.
+%     timepoint  [required]  double, cut time, seconds, measured from the
+%                            start of the event (including grad.delay);
+%                            rounded to the nearest system.gradRasterTime
+%     system     [optional]  struct from mr.opts; defaults to mr.opts()
+%                            if omitted (passing [] explicitly is
+%                            rejected by the parser)
+%
+%   OUTPUT
+%     g1 (part before the cut) and g2 (part after the cut); with a single
+%     output argument, a 1x2 struct array [g1 g2] instead.
+%
+%     For 'trap' and extended-trapezoid inputs both parts are extended
+%     trapezoids created by mr.makeExtendedTrapezoid, structs with fields
+%     (in order returned by fieldnames):
+%       .type       char,    always 'grad'
+%       .channel    char,    'x' | 'y' | 'z', copied from the input
+%       .waveform   column vector, Hz/m, amplitudes at the breakpoints
+%       .delay      double,  seconds; g1 keeps grad.delay, g2.delay is
+%                            grad.delay + timepoint
+%       .tt         column vector, seconds, breakpoint times relative
+%                            to .delay
+%       .shape_dur  double,  seconds, duration of the shape
+%       .area       double,  1/m, area of the part; g1.area + g2.area
+%                            equals the original area
+%       .first      double,  Hz/m, amplitude at the start of the part
+%       .last       double,  Hz/m, amplitude at the end of the part;
+%                            g1.last == g2.first == amplitude at the cut
+%
+%     For arbitrary-gradient inputs both parts are copies of the input
+%     struct with .waveform/.tt split at the cut, so the field order
+%     follows mr.makeArbitraryGrad:
+%       .type, .channel, .waveform, .delay, .area, .tt, .shape_dur,
+%       .first, .last
+%     Same meanings and units as above, except .area: both parts keep
+%     the area value of the ORIGINAL whole gradient; it is not
+%     recomputed for the parts.
+%
+%   ERRORS
+%     - 'attempting to split readily registered object! please register
+%       objects after calling this function or deregister the argument
+%       by calling rmfield(...,'id')': the input gradient has an 'id'
+%       field (it was already registered with a sequence).
+%     - 'Splitting of unsupported event.': grad.type is neither 'grad'
+%       nor 'trap'. Events lacking a 'channel' field (e.g. RF or ADC
+%       events) fail earlier with 'Unrecognized field name "channel"'.
+%     - 'trying to place the splitting time point after the end of the
+%       gradient': for trapezoid and extended-trapezoid inputs, the
+%       (rounded) timepoint is at or beyond the end of the gradient.
+%       Arbitrary-gradient inputs do not raise this error (see NOTES).
+%
+%   NOTES
+%     - If timepoint is not on the gradient raster it is rounded to the
+%       nearest raster edge and a warning is issued: 'splitting the
+%       gradint at a point that is not on a gradient raster edge,
+%       substantial rounding is applied' (typo is in the code).
+%     - For trapezoid inputs, delay, riseTime, flatTime and fallTime are
+%       silently rounded to the nearest gradRasterTime before splitting.
+%     - The amplitude at the cut is obtained by linear interpolation;
+%       g1.last and g2.first are both set to this value.
+%     - If the cut falls inside the leading delay of the gradient, the
+%       delay is converted into an explicit zero-amplitude segment: g1
+%       becomes an all-zero gradient with delay 0 lasting until the cut,
+%       and g2 (delay == timepoint) starts with the remaining
+%       zero-amplitude segment followed by the original waveform.
+%     - Arbitrary gradients: a cut at or before the first sample or at
+%       or after the last sample does not split; the input gradient is
+%       returned unchanged as a single struct. If two output arguments
+%       were requested in this case, MATLAB raises 'Output argument
+%       "varargout{2}" (and possibly others) not assigned ...'.
+%     - Arbitrary gradients with 2x oversampling ('oversampling' option
+%       of mr.makeArbitraryGrad) are supported; the cut index accounts
+%       for the denser sampling.
+%     - Splitting a trapezoid at timepoint 0 fails inside
+%       mr.makeExtendedTrapezoid with 'At least one of the given times
+%       must be non-zero.'.
+%     - Caches an inputParser in a persistent variable for performance;
+%       no other global state.
+%
+%   EXAMPLE
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     Nx = 256;  fov = 256e-3;  deltak = 1/fov;
+%     gro = mr.makeTrapezoid('x', sys, 'FlatArea', Nx*deltak, ...
+%                            'FlatTime', 3.2e-3);
+%     % Cut at the end of the flat top: gro1 is ramp-up plus flat top,
+%     % groSp is the fall ramp, e.g. to be extended into a spoiler
+%     [gro1, groSp] = mr.splitGradientAt(gro, gro.riseTime + gro.flatTime, sys);
+%
+%   SEE ALSO
+%     mr.splitGradient, mr.addGradients, mr.makeExtendedTrapezoid,
+%     mr.makeTrapezoid, mr.makeArbitraryGrad, mr.calcDuration,
+%     mr.Sequence/addBlock, mr.opts
 %
 %   Maxim Zaitsev <maxim.zaitsev@uniklinik-freiburg.de>
 %   Stefan Kroboth <stefan.kroboth@uniklinik-freiburg.de>
