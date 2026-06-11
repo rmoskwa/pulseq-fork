@@ -1,26 +1,120 @@
 function [varargout] = rotate(raxis, angle, varargin)
-%align set alignment of the objects in the block
+%rotate Rotate gradient events about one of the axes x, y or z.
 %
-%   [...] = rotate(axis, angle, obj <, obj> ...);
+%   PURPOSE
+%     Rotates gradient events (trapezoid or arbitrary) about the given
+%     axis by the specified angle, e.g. to play out radial spokes or
+%     spiral arms at successive projection angles. Gradients parallel to
+%     the rotation axis and non-gradient objects (RF, ADC, delays, ...)
+%     are passed through unchanged. Rotated components that land on the
+%     same channel are summed with mr.addGradients. The returned events
+%     are consumed by mr.Sequence/addBlock, either as a cell array or as
+%     an explicit list.
 %
-%   Rotates the corresponding gradinet object(s) about the given axis by 
-%   the specified amount. Gradients parallel to the rotation axis and 
-%   non-gradient objects are not affected. 
-%   Possible rotation axes are 'x', 'y' or 'z'.
+%   SIGNATURES
+%     evs       = mr.rotate(axis, angle, e1, e2, ...)             % cell array out
+%     [o1, ...] = mr.rotate(axis, angle, e1, e2, ...)             % explicit list out
+%     evs       = mr.rotate(axis, angle, 'system', sys, e1, ...)  % system first
+%     evs       = mr.rotate(axis, angle, e1, ..., 'system', sys)  % system last
+%     evs       = mr.rotate(axis, angle, evCell)                  % cell array in
+%     evs       = mr.rotate(axis, angle, block)                   % block struct in
 %
-%   The objects that contain the field 'id' but are not modified by this
-%   function are passed through without modification. For the gradients
-%   that are modified, the field 'id' is removed automatically.
+%     The 'system', sys pair may appear only at the very beginning or the
+%     very end of the object list, not in the middle; the keyword is
+%     case-insensitive. The cell-array input form enables nested calls,
+%     e.g. mr.rotate('z', phi, mr.rotate('y', theta, g)).
 %
-%   Optional parameter list may include the keyword 'system' followed by a
-%   system limits struct. The system can only be provided in the beginning or 
-%   at the ent of the list of optional parameters.
+%   INPUTS
+%     axis       [required]    char, 'x' | 'y' | 'z', the rotation axis.
+%     angle      [required]    double scalar, rotation angle, radians.
+%                              A positive angle rotates right-handedly
+%                              about the axis (x toward y for axis 'z',
+%                              y toward z for 'x', z toward x for 'y'),
+%                              matching the standard rotation matrices
+%                              and mr.rotate3D.
+%     e1, e2...  [required]    Pulseq event structs. Gradient events (type
+%                              'trap' or 'grad') on the two channels
+%                              perpendicular to axis are rotated; all
+%                              other objects (RF, ADC, delays, triggers,
+%                              gradients on the rotation axis, numeric
+%                              values) are passed through unchanged, and
+%                              empty entries are silently dropped.
+%                              Alternatively a single cell array of events
+%                              (e.g. the output of a nested mr.rotate
+%                              call) or a block struct as returned by
+%                              mr.Sequence/getBlock (decomposed internally
+%                              with mr.block2events).
+%     'system'   [name/value]  struct from mr.opts, used when rotated
+%                              components landing on the same channel are
+%                              combined with mr.addGradients; if omitted,
+%                              mr.addGradients falls back to mr.opts()
+%                              defaults.
 %
-%   Returns either a cell-array of objects if one return parameter is
-%   provided or an explicit list of objects if multiple parameters are
-%   given. Can be used directly as a parameter of seq.addBlock().
+%   OUTPUT
+%     The same events with the gradients rotated, reordered: passed-through
+%     objects first (in input order), then the rotated gradient events (at
+%     most one per channel) last. The number of requested outputs selects
+%     the form:
+%       - a single output: a cell array of the events, which
+%         mr.Sequence/addBlock accepts directly;
+%       - multiple outputs: the events assigned in the same order; if
+%         fewer outputs than events are requested, the trailing events
+%         (i.e. the rotated gradients) are lost with a warning.
+%     Properties of the rotated gradients:
+%       - a rotated gradient's projections are scaled by cos(angle) /
+%         sin(angle); if only one input gradient feeds a channel, the
+%         result keeps its type ('trap' stays 'trap') with amplitude and
+%         area scaled; if two inputs feed the same channel, they are
+%         summed with mr.addGradients and the result is generally an
+%         arbitrary gradient (type 'grad');
+%       - near-zero components (below 1e-6 of the largest rotated
+%         gradient amplitude) are eliminated, so the number of returned
+%         events varies with angle (e.g. a 90-degree rotation about z
+%         turns a single x gradient into a single y gradient);
+%       - the 'id' field is removed from rotated gradients (they are new
+%         objects); passed-through events keep their 'id' if present.
 %
-%   See also  mr.rotate3D, Sequence.addBlock
+%   ERRORS
+%     - 'incorrect axis specification': axis is not 'x', 'y' or 'z'.
+%     - 'Rotation angle needs to be a scalar value': angle is not a
+%       numeric scalar.
+%     - 'Error parsing input parameters, keyword 'system' is not followed
+%       by a valid system struct': the argument after the 'system' keyword
+%       is not a struct with a gradRasterTime field.
+%
+%   NOTES
+%     - Output order differs from input order: rotated gradients always
+%       move to the end of the returned list. With the explicit-list
+%       output form, request enough outputs (or use the single cell-array
+%       output form), otherwise the rotated gradients are dropped with the
+%       warning 'insufficient number of return parameters, some rotated
+%       gradient components might go lost'.
+%     - At least one event object must be supplied after angle; otherwise
+%       the function fails with a MATLAB index error.
+%     - In the block-struct input form the block duration is passed
+%       through as a numeric entry in the output, which
+%       mr.Sequence/addBlock interprets as the required block duration.
+%     - Pass 'system' whenever two input gradients are perpendicular to
+%       the rotation axis (so their rotated components are summed), to
+%       make mr.addGradients use your raster and limits instead of
+%       mr.opts() defaults.
+%
+%   EXAMPLE
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     fov = 250e-3;  Nx = 64;  deltak = 1/fov;
+%     gx  = mr.makeTrapezoid('x', sys, 'FlatArea', Nx*deltak, 'FlatTime', 3.2e-3);
+%     adc = mr.makeAdc(Nx, sys, 'Duration', gx.flatTime, 'Delay', gx.riseTime);
+%     seq = mr.Sequence(sys);
+%     Nspokes = 8;   % radial readout: one spoke per repetition
+%     for i = 1:Nspokes
+%         phi = (i-1)*pi/Nspokes;
+%         seq.addBlock(mr.rotate('z', phi, gx, adc, 'system', sys));
+%     end
+%
+%   SEE ALSO
+%     mr.rotate3D, mr.scaleGrad, mr.addGradients, mr.block2events,
+%     mr.Sequence/addBlock
 %
 %   Maxim Zaitsev <maxim.zaitsev@uniklinik-freiburg.de>
 
