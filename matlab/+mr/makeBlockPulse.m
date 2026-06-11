@@ -1,24 +1,137 @@
 function [rf, delay] = makeBlockPulse(flip,varargin)
-%makeBlockPulse Create a block pulse with optional slice selectiveness.
-%   rf=makeBlockPulse(flip, 'Duration', dur) Create block pulse
-%   with given flip angle and duration.
+%makeBlockPulse Create a block (rectangular, hard) RF pulse.
 %
-%   rf=makeBlockPulse(flip, 'Bandwidth', bw) Create block pulse
-%   with given flip angle and bandwidth (Hz). The duration is calculated as
-%   1/(4*bw)
+%   PURPOSE
+%     Build a constant-amplitude ("hard") RF pulse struct with a given flip
+%     angle and a duration specified directly or derived from a bandwidth.
+%     The returned struct is consumed by mr.Sequence/addBlock to add the
+%     pulse to a sequence. Despite the parser accepting slice parameters,
+%     this function does NOT create a slice-select gradient (see NOTES);
+%     for slice-selective excitation use mr.makeSincPulse or
+%     mr.makeGaussPulse.
 %
-%   rf=makeBlockPulse(..., 'freqOffset', f,'phaseOffset',p)
-%   Create block pulse with frequency offset and phase offset.
+%   SIGNATURES
+%     rf = mr.makeBlockPulse(flipAngle, 'Duration', d, 'use', u)
+%     rf = mr.makeBlockPulse(flipAngle, 'Bandwidth', bw, 'use', u)
+%     rf = mr.makeBlockPulse(flipAngle, 'Bandwidth', bw, 'timeBwProduct', tbw, 'use', u)
+%     rf = mr.makeBlockPulse(flipAngle, system, ...)            % system as 2nd positional arg
+%     rf = mr.makeBlockPulse(flipAngle, ..., 'system', system)  % system as name/value
+%     [rf, rfDelay] = mr.makeBlockPulse(...)                    % + ringdown delay event
 %
-%   rf=makeBlockPulse(..., 'ppmOffset')
-%   Create block RF pulse with frequency offset specified in PPM (e.g.
-%   actual frequency offset proportional to the true Larmor frequency); can
-%   be combined with the 'freqOffset' specified in Hz.
+%     One of 'Duration' or 'Bandwidth' must be supplied. A nonzero
+%     'Duration' wins and 'Bandwidth'/'timeBwProduct' are ignored;
+%     otherwise duration = timeBwProduct/bandwidth if both are > 0,
+%     else duration = 1/(4*bandwidth).
+%     If system is omitted, mr.opts() is used.
+%     The 'use' parameter is effectively mandatory since Pulseq v1.5.0
+%     (see NOTES). Parameter names are case-insensitive.
 %
-%   [rf, delay]=makeBlockPulse(...) returns the corresponding delay object 
-%   that takes care of the RF ringdown time.
+%   INPUTS
+%     flipAngle         [required]    double, flip angle, radians
+%     system            [optional]    struct from mr.opts; defaults to mr.opts() if omitted
+%     'Duration'        [name/value]  double, pulse duration, seconds, default 0
+%                                     (0 means: derive from bandwidth). Rounded to the
+%                                     nearest system.rfRasterTime (see NOTES).
+%     'freqOffset'      [name/value]  double, RF frequency offset, Hz, default 0
+%     'phaseOffset'     [name/value]  double, RF phase offset, radians, default 0
+%     'freqPPM'         [name/value]  double, frequency offset in PPM of the Larmor
+%                                     frequency (proportional to system B0 and gamma),
+%                                     default 0. Combines with 'freqOffset'.
+%     'phasePPM'        [name/value]  double, phase offset in PPM, default 0
+%     'timeBwProduct'   [name/value]  double, time-bandwidth product, dimensionless,
+%                                     default 0. When > 0 (and 'Duration' is 0),
+%                                     duration = timeBwProduct/bandwidth; requires
+%                                     'Bandwidth' > 0.
+%     'Bandwidth'       [name/value]  double, pulse bandwidth, Hz, default 0. Used only
+%                                     when 'Duration' is 0/omitted.
+%     'maxGrad'         [name/value]  accepted but IGNORED (see NOTES)
+%     'maxSlew'         [name/value]  accepted but IGNORED (see NOTES)
+%     'sliceThickness'  [name/value]  accepted but IGNORED (see NOTES)
+%     'delay'           [name/value]  double, delay before the pulse, seconds, default 0.
+%                                     Silently bumped to system.rfDeadTime if smaller
+%                                     (see NOTES).
+%     'use'             [name/value]  char, intended pulse use, one of
+%                                     mr.getSupportedRfUse(): 'excitation', 'refocusing',
+%                                     'inversion', 'saturation', 'preparation', 'other',
+%                                     'undefined'. Default 'u'. Pass the exact lowercase
+%                                     tag (see NOTES on validation pitfalls).
 %
-%   See also  Sequence.addBlock
+%   OUTPUT
+%     rf  struct with fields (in order returned by fieldnames):
+%       .type          char,   always 'rf'
+%       .signal        2x1 double, constant RF amplitude, Hz (gamma*B1),
+%                              = flipAngle/(2*pi)/shape_dur at both samples,
+%                              so the achieved flip angle is exact
+%       .t             2x1 double, sample times [0; shape_dur], seconds
+%       .shape_dur     double, pulse duration rounded to the nearest
+%                              system.rfRasterTime, seconds
+%       .freqOffset    double, Hz
+%       .phaseOffset   double, radians
+%       .freqPPM       double, PPM
+%       .phasePPM      double, PPM
+%       .deadTime      double, copy of system.rfDeadTime, seconds
+%       .ringdownTime  double, copy of system.rfRingdownTime, seconds
+%       .delay         double, delay before the pulse, seconds
+%                              (>= system.rfDeadTime; see NOTES)
+%       .center        double, time of the pulse center relative to the shape
+%                              start, = shape_dur/2, seconds
+%       .use           char,   the 'use' value exactly as passed, default 'u'
+%                              (stored raw, not normalized; see NOTES)
+%
+%     rfDelay  (optional 2nd output) delay event from mr.makeDelay with
+%              .delay = mr.calcDuration(rf), seconds, i.e.
+%              rf.delay + rf.shape_dur + rf.ringdownTime: a delay covering
+%              the whole pulse including the ringdown time.
+%
+%   ERRORS
+%     - 'Either bandwidth or duration must be defined': 'Duration' and
+%       'Bandwidth' are both 0/omitted ('timeBwProduct' alone does not
+%       count: it requires 'Bandwidth').
+%     - 'Duration is too short: it rounds to zero RF raster intervals': the
+%       requested or derived duration is below half of system.rfRasterTime.
+%     - MATLAB:unrecognizedStringChoice ('The value of 'use' is invalid...'):
+%       'use' does not case-insensitively prefix-match any supported tag.
+%     - MATLAB:InputParser:ArgumentFailedValidation: non-numeric value for a
+%       numeric parameter, or non-struct for system.
+%
+%   NOTES
+%     - The duration is rounded to the nearest system.rfRasterTime and the
+%       amplitude is computed from the rounded duration, so the achieved
+%       flip angle is exact; for off-raster requests shape_dur differs
+%       from the requested duration.
+%     - 'maxGrad', 'maxSlew' and 'sliceThickness' are registered by the
+%       parser but never used: no slice-select gradient is created and the
+%       rf struct is identical with or without them ("slice selectiveness"
+%       from the old help text is not implemented).
+%     - The 'use' validator accepts case-insensitive prefixes ('Excitation',
+%       'exc'), but rf.use stores the raw string unmodified. At addBlock /
+%       registration time, mr.Sequence only recognizes the exact lowercase
+%       full tags; anything else (including the default 'u' and prefix or
+%       case variants) triggers an 'Unknown or undefined RF pulse intended
+%       use' warning and is serialized as 'undefined'. Always pass the
+%       exact lowercase tag from mr.getSupportedRfUse().
+%     - The .delay field is silently increased to system.rfDeadTime if the
+%       requested delay is smaller.
+%     - If the amplitude exceeds system.maxB1, a warning 'WARNING: system
+%       maximum RF amplitude exceeded (...%)' is printed but the struct is
+%       still returned. With the default maxB1 (20 uT, approx. 851.5 Hz)
+%       this fires e.g. for a 180-degree pulse shorter than approx. 587 us.
+%     - Caches an inputParser in a persistent variable for performance;
+%       no other global state.
+%
+%   EXAMPLE
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s', ...
+%                   'rfRingdownTime', 20e-6, 'rfDeadTime', 100e-6);
+%     % 90-degree hard excitation pulse, 0.3 ms (FID-style)
+%     rf = mr.makeBlockPulse(pi/2, sys, 'Duration', 0.3e-3, 'use', 'excitation');
+%     % low-flip-angle excitation with the ringdown delay event (3D GRE style)
+%     [rf2, rfDelay] = mr.makeBlockPulse(8*pi/180, sys, 'Duration', 0.2e-3, ...
+%                                        'use', 'excitation');
+%
+%   SEE ALSO
+%     mr.makeSincPulse, mr.makeGaussPulse, mr.makeArbitraryRf, mr.makeDelay,
+%     mr.getSupportedRfUse, mr.opts, mr.calcDuration, mr.Sequence/addBlock
 
 validPulseUses = mr.getSupportedRfUse();
 
