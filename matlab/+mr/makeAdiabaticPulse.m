@@ -1,56 +1,225 @@
 function [rf, gz, gzr, delay] = makeAdiabaticPulse(type,varargin)
-%makeAdiabaticPulse make an aiabatic inversion pulse
-%     a wrapper to a python function(see below). See supported params below
-%     in the 'parser' section. Currently it will probably only work on
-%     Linux. On my system I could install the required Python library by
-%     executing "pip3 install sigpy"
-%     type must be one of {'hypsec','wurst'}
-%     BE CAREFUL, some parameters only affect certain pulse types and are
-%     ignored for other; e.g. bandwidth is ignored if type='hypsec'.
+%makeAdiabaticPulse Create an adiabatic inversion RF pulse, optionally slice-selective.
 %
-%     hypsec(n=512, beta=800, mu=4.9, dur=0.012)
-%         Design a hyperbolic secant adiabatic pulse.
+%   PURPOSE
+%     Build an adiabatic inversion RF pulse struct of the 'hypsec'
+%     (hyperbolic secant) or 'wurst' (wideband, uniform rate, smooth
+%     truncation) type and, optionally, the matching slice-selection and
+%     slice-refocusing trapezoid gradients. The returned structs are
+%     consumed by mr.Sequence/addBlock to add the pulse to a sequence.
+%     The AM and FM waveforms are designed by the Python library SigPy
+%     (sigpy.mri.rf), which is run in an external Python process: a Python
+%     installation with the sigpy package (e.g. "pip install sigpy") must
+%     be reachable from MATLAB. Unlike the other RF constructors there is
+%     no flip angle parameter: the pulse amplitude is set by the adiabatic
+%     condition through the 'adiabaticity' parameter (see NOTES).
 %
-%         mu * beta becomes the amplitude of the frequency sweep
+%   SIGNATURES
+%     rf = mr.makeAdiabaticPulse(type)
+%     rf = mr.makeAdiabaticPulse(type, system, ...)                 % system as 2nd positional arg
+%     rf = mr.makeAdiabaticPulse(type, ..., 'system', system)       % system as name/value
+%     [rf, gz] = mr.makeAdiabaticPulse(..., 'sliceThickness', st)   % + slice-select gradient
+%     [rf, gz, gzr] = mr.makeAdiabaticPulse(..., 'sliceThickness', st) % + slice-refocus gradient
+%     [rf, gz, gzr, rfDelay] = mr.makeAdiabaticPulse(...)           % + ringdown delay event
 %
-%         Args:
-%             n (int): number of samples (should be a multiple of 4).
-%             beta (float): AM waveform parameter.
-%             mu (float): a constant, determines amplitude of frequency sweep.
-%             dur (float): pulse time (s).
+%     type must be the exact lowercase name 'hypsec' or 'wurst' (see NOTES
+%     on the abbreviation pitfall). Some parameters only affect one pulse
+%     type and are silently ignored for the other: 'beta' and 'mu' apply to
+%     'hypsec' only, 'n_fac' and 'bandwidth' to 'wurst' only.
+%     'sliceThickness' is required as soon as more than one output is
+%     requested. If system is omitted, mr.opts() is used. The 'use'
+%     parameter is effectively mandatory since Pulseq v1.5.0 (see NOTES).
 %
-%         Returns:
-%             2-element tuple containing
+%   INPUTS
+%     type              [required]    char, pulse type, 'hypsec' or 'wurst'
+%     system            [optional]    struct from mr.opts; defaults to mr.opts() if omitted
+%     'duration'        [name/value]  double, pulse duration, seconds, default 10e-3.
+%                                     The shape is sampled with
+%                                     Nraw = round(duration/dwell) points (see NOTES
+%                                     on the multiple-of-4 design grid).
+%     'freqOffset'      [name/value]  double, RF frequency offset, Hz, default 0
+%     'phaseOffset'     [name/value]  double, RF phase offset, radians, default 0
+%     'freqPPM'         [name/value]  double, frequency offset in PPM of the Larmor
+%                                     frequency (proportional to system B0 and gamma),
+%                                     default 0. Combines with 'freqOffset'.
+%     'phasePPM'        [name/value]  double, phase offset in PPM, default 0
+%     'beta'            [name/value]  double, hypsec AM waveform parameter, 1/s,
+%                                     default 800: AM = sech(beta*tt) with tt the
+%                                     time from the pulse center. 'hypsec' only.
+%     'mu'              [name/value]  double, dimensionless, default 4.9: mu*beta is
+%                                     the amplitude of the hypsec frequency sweep
+%                                     FM = -mu*beta*tanh(beta*tt), radians/s.
+%                                     'hypsec' only.
+%     'n_fac'           [name/value]  double (integer), power in the WURST AM term
+%                                     1-abs(cos(pi*t/duration))^n_fac, dimensionless,
+%                                     default 40; ~20 or greater is typical.
+%                                     'wurst' only.
+%     'bandwidth'       [name/value]  double, WURST frequency-sweep bandwidth, Hz,
+%                                     default 40000. 'wurst' only: ignored for
+%                                     'hypsec', where the sweep amplitude is
+%                                     mu*beta instead.
+%     'adiabaticity'    [name/value]  double, dimensionless, default 4. Sets the
+%                                     peak amplitude via the adiabatic condition
+%                                     (see OUTPUT .signal); the peak scales with
+%                                     sqrt(adiabaticity).
+%     'maxGrad'         [name/value]  double, gradient amplitude limit override, Hz/m,
+%                                     default 0 (0: use system.maxGrad). Only used
+%                                     when building gz/gzr.
+%     'maxSlew'         [name/value]  double, gradient slew rate limit override, Hz/m/s,
+%                                     default 0 (0: use system.maxSlew). Only used
+%                                     when building gz/gzr.
+%     'sliceThickness'  [name/value]  double, slice thickness, meters, default 0.
+%                                     Required (> 0) when more than one output is
+%                                     requested; sets the slice gradient amplitude
+%                                     BW/sliceThickness, Hz/m (see gz below).
+%     'delay'           [name/value]  double, delay before the pulse, seconds, default 0.
+%                                     Silently bumped to system.rfDeadTime and aligned
+%                                     with the slice gradient (see NOTES).
+%     'dwell'           [name/value]  double, RF sample spacing, seconds, default 0
+%                                     (0: use system.rfRasterTime)
+%     'use'             [name/value]  char, intended pulse use, one of
+%                                     mr.getSupportedRfUse(): 'excitation', 'refocusing',
+%                                     'inversion', 'saturation', 'preparation', 'other',
+%                                     'undefined'. Default 'u'. Pass 'inversion' (or
+%                                     'refocusing') explicitly; see NOTES on
+%                                     validation pitfalls.
+%     'pythonCmd'       [name/value]  char or string, Python executable (command or
+%                                     full path) to use, default '' (auto-detect: the
+%                                     first of python3, python, py on the system path
+%                                     that can import sigpy; see SIDE EFFECTS on
+%                                     caching). When given, it is checked with
+%                                     '--version' and 'import sigpy' before use.
 %
-%             - **a** (*array*): AM waveform.
-%             - **om** (*array*): FM waveform (radians/s).
+%   OUTPUT
+%     rf  struct with fields (in order returned by fieldnames):
+%       .type          char,   always 'rf'
+%       .signal        1xN complex double (row), RF samples AM(t)*exp(1i*phase(t)),
+%                              Hz (gamma*B1). The FM waveform is realized as phase
+%                              modulation, phase = cumsum(FM)*dwell, re-referenced
+%                              to 0 at the FM zero crossing (pulse center). The
+%                              relative AM waveform from SigPy is scaled by
+%                              sqrt(adiabaticity*roc)/(2*pi*am0), where roc is
+%                              |dFM/dt| at the pulse center (radians/s^2) and am0
+%                              the relative AM value there; for hypsec the
+%                              resulting peak is beta*sqrt(mu*adiabaticity)/(2*pi)
+%                              Hz (563.7 Hz with the defaults).
+%       .t             1xN double (row), sample times (i-0.5)*dwell, i.e. mid-dwell
+%                              sample positions, seconds
+%       .shape_dur     double, sampled shape duration Nraw*dwell with
+%                              Nraw = round(duration/dwell), seconds
+%       .freqOffset    double, Hz
+%       .phaseOffset   double, radians
+%       .freqPPM       double, PPM
+%       .phasePPM      double, PPM
+%       .deadTime      double, copy of system.rfDeadTime, seconds
+%       .ringdownTime  double, copy of system.rfRingdownTime, seconds
+%       .delay         double, delay before the shape, seconds
+%                              (>= system.rfDeadTime; see NOTES)
+%       .center        double, effective rotation center from mr.calcRfCenter,
+%                              relative to the shape start, seconds; for these AM
+%                              shapes the position of the AM peak, near the middle
+%                              of the pulse
+%       .use           char,   the 'use' value exactly as passed, default 'u'
+%                              (stored raw, not normalized; see NOTES)
 %
-%         References:
-%             Baum, J., Tycko, R. and Pines, A. (1985). 'Broadband and adiabatic
-%             inversion of a two-level system by phase-modulated pulses'.
-%             Phys. Rev. A., 32:3435-3447.
+%     gz   (optional 2nd output) slice-selection trapezoid on the 'z'
+%          channel from mr.makeTrapezoid: amplitude = BW/sliceThickness
+%          (Hz/m), flat time = duration (seconds), flat area =
+%          amplitude*duration (1/m). BW (Hz) is mr.calcRfBandwidth(rf, 0.1)
+%          for 'hypsec' and the 'bandwidth' parameter for 'wurst'. Its
+%          .delay is set so the flat top starts together with the RF shape
+%          (see NOTES).
 %
-%     wurst(n=512, n_fac=40, bw=40000.0, dur=0.002)
-%         Design a WURST (wideband, uniform rate, smooth truncation) adiabatic
-%          inversion pulse
+%     gzr  (optional 3rd output) slice-refocusing trapezoid on the 'z'
+%          channel from mr.makeTrapezoid with area =
+%          -flatArea*(1 - rf.center/rf.shape_dur) - 0.5*(gz.area - flatArea)
+%          (1/m), i.e. it rephases the slice-gradient area accumulated from
+%          the pulse center to the end of the ramp-down.
 %
-%         Args:
-%             n (int): number of samples (should be a multiple of 4).
-%             n_fac (int): power to exponentiate to within AM term. ~20 or greater is
-%              typical.
-%             bw (float): pulse bandwidth.
-%             dur (float): pulse time (s).
+%     rfDelay  (optional 4th output) delay event from mr.makeDelay with
+%              .delay = mr.calcDuration(rf), seconds, i.e.
+%              rf.delay + rf.shape_dur + rf.ringdownTime: a delay covering
+%              the whole pulse including the ringdown time.
 %
+%   ERRORS
+%     - 'python executable with installed sigPy not found, please check your
+%       system PATH settings and Python installation': auto-detection found
+%       no Python executable that can import sigpy.
+%     - 'provided python executable '...' returns an error on the version
+%       check': 'pythonCmd' cannot be executed.
+%     - 'provided python executable '...' returns an error on the sigPy
+%       check': 'pythonCmd' runs but cannot import sigpy.
+%     - 'executing python command failed': the SigPy design call returned a
+%       nonzero exit status.
+%     - 'could not find usable data in the response of the Python command':
+%       the Python output did not contain the expected AM/FM vectors.
+%     - 'unsupported adiabatic pulse type': type passed as an abbreviation or
+%       with different case ('w', 'HYPSEC'): accepted by the validator but
+%       not by the type dispatch (see NOTES).
+%     - 'SliceThickness must be provided': more than one output requested
+%       with 'sliceThickness' omitted or <= 0.
+%     - MATLAB:unrecognizedStringChoice ('The value of 'type' is invalid...'):
+%       type or 'use' does not case-insensitively prefix-match any valid
+%       value.
+%     - MATLAB:InputParser:ArgumentFailedValidation: non-numeric value for a
+%       numeric parameter, or non-struct for system.
 %
-%         Returns:
-%             2-element tuple containing
-%            - **a** (*array*): AM waveform.
-%             - **om** (*array*): FM waveform (radians/s).
+%   SIDE EFFECTS
+%     - Runs Python in an external process via system() on every call (plus
+%       two extra check calls when 'pythonCmd' is given).
+%     - The auto-detected Python executable is cached for the MATLAB session
+%       in a persistent variable inside mr.aux.isSigPyAvailable; use 'clear
+%       functions' to force re-detection.
+%     - Caches an inputParser in a persistent variable for performance.
 %
-%         References:
-%             Kupce, E. and Freeman, R. (1995). 'Stretched Adiabatic Pulses for
-%             Broadband Spin Inversion'.
-%             J. Magn. Reson. Ser. A., 117:246-256.
+%   NOTES
+%     - The type validator accepts case-insensitive prefixes ('w', 'HYPSEC'),
+%       but the type dispatch compares the raw string against the exact
+%       lowercase names, so any abbreviation or case variant fails with
+%       'unsupported adiabatic pulse type' (after the Python checks). Always
+%       pass 'hypsec' or 'wurst' verbatim.
+%     - The number of design samples is floor(Nraw/4)*4 with
+%       Nraw = round(duration/dwell): SigPy requires a multiple of 4. If Nraw
+%       is not a multiple of 4, the designed shape is zero-padded back to
+%       Nraw samples (split between start and end, one extra zero at the
+%       start for odd pad lengths); shape_dur is always Nraw*dwell.
+%     - With the default duration 10e-3 and dwell (rfRasterTime 1e-6) the
+%       pulse has 10000 samples; the SigPy defaults quoted in its own
+%       documentation (n=512, dur 0.012 or 0.002) do not apply here.
+%     - If the peak amplitude exceeds system.maxB1, a warning 'WARNING:
+%       system maximum RF amplitude exceeded (...%)' is printed but the
+%       structs are still returned. Note that 'wurst' pulses with typical
+%       parameters exceed the default maxB1 of 851.52 Hz (20 uT): e.g. a
+%       6 kHz bandwidth over 4.6 ms gives a 911 Hz peak.
+%     - The .delay field is silently increased to system.rfDeadTime if the
+%       requested delay is smaller. When gradients are requested, gz.delay
+%       and rf.delay are further adjusted (on the gradient raster) so that
+%       the gradient flat top and the RF shape start together, i.e.
+%       rf.delay = gz.delay + gz.riseTime on return.
+%     - The 'use' validator accepts case-insensitive prefixes, but rf.use
+%       stores the raw string unmodified. At addBlock / registration time,
+%       mr.Sequence only recognizes the exact lowercase full tags; anything
+%       else (including the default 'u') triggers an 'Unknown or undefined
+%       RF pulse intended use' warning and is serialized as 'undefined'.
+%       Pass 'use', 'inversion' (or 'refocusing') explicitly.
+%     - References: hypsec: Baum, J., Tycko, R. and Pines, A. (1985).
+%       'Broadband and adiabatic inversion of a two-level system by
+%       phase-modulated pulses'. Phys. Rev. A., 32:3435-3447. wurst:
+%       Kupce, E. and Freeman, R. (1995). 'Stretched Adiabatic Pulses for
+%       Broadband Spin Inversion'. J. Magn. Reson. Ser. A., 117:246-256.
+%
+%   EXAMPLE
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s', ...
+%                   'rfDeadTime', 100e-6, 'rfRingdownTime', 30e-6);
+%     % non-selective adiabatic inversion for MPRAGE (writeMPRAGE.m)
+%     rf180 = mr.makeAdiabaticPulse('hypsec', sys, 'Duration', 10.24e-3, ...
+%         'dwell', 1e-5, 'use', 'inversion');
+%
+%   SEE ALSO
+%     mr.makeBlockPulse, mr.makeSincPulse, mr.makeGaussPulse, mr.makeArbitraryRf,
+%     mr.calcRfBandwidth, mr.calcRfCenter, mr.makeTrapezoid, mr.makeDelay,
+%     mr.getSupportedRfUse, mr.opts, mr.Sequence/addBlock
 
 
 validPulseTypes = {'hypsec','wurst'};
