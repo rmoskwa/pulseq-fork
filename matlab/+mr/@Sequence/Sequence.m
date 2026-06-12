@@ -341,9 +341,46 @@ classdef Sequence < handle
         [R, Rax, F] = gradSpectrum(obj, FB, fmax, plt)
 
         function [duration, numBlocks, eventCount]=duration(obj)
-            % duration()
-            %     Returns the total duration of the sequence
-            %     optionally returns the total count of events
+            %duration Return the total duration of the sequence.
+            %
+            %   PURPOSE
+            %     Sums the stored block durations. Cheap: works off the
+            %     cached seq.blockDurations and the event-ID table without
+            %     reconstructing any events. Optionally also returns the
+            %     number of blocks and per-event-type usage counts.
+            %
+            %   SIGNATURES
+            %     d = seq.duration()
+            %     [d, numBlocks] = seq.duration()
+            %     [d, numBlocks, eventCount] = seq.duration()
+            %
+            %   INPUTS
+            %     none
+            %
+            %   OUTPUT
+            %     d           seconds, total sequence duration (sum of
+            %                 seq.blockDurations)
+            %     numBlocks   number of blocks in the sequence
+            %     eventCount  1x7 double, number of blocks with an entry in
+            %                 each column of the internal event table:
+            %                 [unused, rf, gx, gy, gz, adc, extensions].
+            %                 Column 1 is a historical delay column (always
+            %                 0 since Pulseq v1.4). The extensions column
+            %                 counts blocks carrying ANY extension event
+            %                 (trigger, label, softDelay, rfShim,
+            %                 rotation), not individual extension events.
+            %
+            %   NOTES
+            %     - Requesting eventCount from an empty sequence (0 blocks)
+            %       fails with MATLAB:unassignedOutputs; the one- and
+            %       two-output forms return 0.
+            %
+            %   EXAMPLE
+            %     [total, nBlocks] = seq.duration();
+            %     fprintf('sequence: %g s in %d blocks\n', total, nBlocks);
+            %
+            %   SEE ALSO
+            %     mr.Sequence.checkTiming, mr.calcDuration
             %
 
             % Loop over blocks and gather statistics
@@ -631,15 +668,31 @@ classdef Sequence < handle
         end
 
         function value=getDefinition(obj,key)
-            %getDefinition Return the values of custom definition.
-            %   val=getDefinitions(seqObj,key) Return value of the
-            %   definition specified by the key.
-
-            %   These definitions can be added manually or read from the
-            %   header of a sequence file defined in the sequence header.
-            %   An empty array is return if the key is not defined.
+            %getDefinition Return the value of a custom definition.
             %
-            %   See also setDefinition
+            %   PURPOSE
+            %     Looks up an entry of the sequence definitions
+            %     (seq.definitions, the [DEFINITIONS] section of the .seq
+            %     file format), as set with setDefinition or loaded from a
+            %     file by read.
+            %
+            %   SIGNATURES
+            %     val = seq.getDefinition(key)
+            %
+            %   INPUTS
+            %     key  [required]  char, definition name. Keys are
+            %          case-sensitive.
+            %
+            %   OUTPUT
+            %     val  the stored value (numeric scalar or vector, or
+            %          char), or [] if the key is not defined.
+            %
+            %   EXAMPLE
+            %     fov = seq.getDefinition('FOV');
+            %     if isempty(fov), error('FOV definition missing'); end
+            %
+            %   SEE ALSO
+            %     mr.Sequence.setDefinition, mr.Sequence.read
             if isKey(obj.definitions,key)
                 value = obj.definitions(key);
             else
@@ -648,12 +701,43 @@ classdef Sequence < handle
         end
 
         function setDefinition(seqObj,key,val)
-            %setDefinition Modify a custom definition of the sequence.
-            %   setDefinition(seqObj,def,val) Set the user definition 'key'
-            %   to value 'val'. If the definition does not exist it will be
-            %   created.
+            %setDefinition Set a custom definition of the sequence.
             %
-            %   See also getDefinition
+            %   PURPOSE
+            %     Creates or overwrites an entry of the sequence
+            %     definitions, written by seq.write into the [DEFINITIONS]
+            %     section of the .seq file. Definitions carry metadata that
+            %     scanner interpreters and reconstruction code read back;
+            %     by convention all demo sequences set 'FOV' and 'Name'
+            %     before writing. The constructor presets the four
+            %     raster-time definitions and checkTiming maintains
+            %     'TotalDuration'.
+            %
+            %   SIGNATURES
+            %     seq.setDefinition(key, val)
+            %
+            %   INPUTS
+            %     key  [required]  char, definition name. Keys are
+            %          case-sensitive.
+            %     val  [required]  numeric scalar or vector, or char
+            %          string; stored and written to the .seq file as-is.
+            %
+            %   OUTPUT
+            %     none: the sequence object is modified in place.
+            %
+            %   NOTES
+            %     - 'FOV' values are expected in METERS: if max(val) > 1 a
+            %       warning is issued ('definition FOV uses values
+            %       exceeding 1m. New Pulseq interpreters expect values in
+            %       units of meters!') but the value is stored unchanged.
+            %
+            %   EXAMPLE
+            %     seq.setDefinition('FOV', [0.256 0.256 0.005]); % meters
+            %     seq.setDefinition('Name', 'gre');
+            %
+            %   SEE ALSO
+            %     mr.Sequence.getDefinition, mr.Sequence.write,
+            %     mr.Sequence.checkTiming
             if strcmp(key,'FOV')
                 % issue a warning if FOV is too large e.g. is in mm
                 if max(val)>1
