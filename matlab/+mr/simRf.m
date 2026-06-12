@@ -1,33 +1,120 @@
 function [Mz_z,Mz_xy,F,ref_eff,Mx_xy,My_xy]=simRf(rf,rephase_factor,prephase_factor) 
 %simRf Simulate an RF pulse with the given pulse shape.
-%   [Mz_z,Mz_xy,F,ref_eff,Mx_xy,My_xy]=simRf(pulse,prephase_factor,rephase_factor) 
-%   Performs a rapid RF pulse simulation based on the rotation formalism.
-%   The algorithm is optimized by using quaternions to represent rotations. 
-%   The compulsory parameter 'rf' is the Pulseq RF pulse. Optional
-%   parameter 'rephase_factor' is needed in several cases e.g. to correclty 
-%   visualize the phase of the magnetization for slice-selective
-%   excitation. Another optional parameter 'prephase_factor' is an 
-%   experimental parameter useful for simulating refocusing pulses or
-%   spoiling needed. 
-%   Return values: 
-%     Mz_z,Mz_xy:  z and xy comnponents of the magnetisation after the pulse
-%                  assuming the unit magnetization was aligned with z before
-%                  the pulse. Useful for assessing excitation RF pulses. 
-%     F:           frequency axis in Hz 
-%     ref_eff:     Refocusing efficiency of the pulse as a complex value.
-%                  Magnitude of ref_eff seems to closely follow Mz_z. Phase
-%                  of ref_eff is related to the effective phase of the RF
-%                  pulse, e.g. the axis of the planar flip.
-%     Mx_xy,My_xy: xy magnetizations after the RF pulse assuming the unit
-%                  magnetization was aligned with x or y axis prior to the
-%                  pulse, respectively. Useful for detailed analyses of
-%                  refocusing pulses.
 %
-%   The implementation was inspired by the example by Dr. Tony Stoecker
-%   (https://github.com/stoeckert/mr-simu-example-ismrm19)
-%   The algorithm was rewritten to quaternions and vectorized for 
-%   performance by MZ 
+%   PURPOSE
+%     Rapid frequency-domain simulation of a single RF pulse based on the
+%     rotation formalism, using quaternions to represent rotations and
+%     vectorized over frequency offsets. Returns the magnetization after
+%     the pulse for a unit magnetization initially along +z (excitation
+%     analysis) and along +x / +y (refocusing analysis), for a range of
+%     frequency offsets around the pulse center frequency. Relaxation is
+%     not simulated. Typical uses: checking slice, inversion or saturation
+%     profiles of pulses created with mr.makeSincPulse, mr.makeGaussPulse,
+%     mr.makeBlockPulse, mr.makeSLRpulse, mr.makeAdiabaticPulse or
+%     mr.makeArbitraryRf, and assessing the refocusing efficiency of
+%     spin-echo pulses. For a slice-selective pulse played out with
+%     gradient gz the frequency axis maps to through-slice position as
+%     z = F/gz.amplitude.
 %
+%   SIGNATURES
+%     [Mz_z, Mz_xy, F] = mr.simRf(rf)
+%     [Mz_z, Mz_xy, F, ref_eff, Mx_xy, My_xy] = mr.simRf(rf)
+%     [...] = mr.simRf(rf, rephase_factor)
+%     [...] = mr.simRf(rf, rephase_factor, prephase_factor)
+%
+%     All arguments are positional and must be given in order; they
+%     cannot be passed as name/value pairs.
+%
+%   INPUTS
+%     rf               [required]  struct, RF event from mr.makeSincPulse,
+%                                  mr.makeGaussPulse, mr.makeBlockPulse,
+%                                  mr.makeSLRpulse, mr.makeAdiabaticPulse or
+%                                  mr.makeArbitraryRf. Fields used: .t
+%                                  (seconds), .signal (Hz), .freqOffset (Hz),
+%                                  .phaseOffset (radians), .freqPPM (PPM),
+%                                  .phasePPM (PPM), .shape_dur (seconds),
+%                                  .center (seconds) and, if present, .use.
+%                                  rf.delay and the system dead/ringdown
+%                                  times are ignored.
+%     rephase_factor   [optional]  double, dimensionless. Strength of an
+%                                  ideal rephasing gradient (or right
+%                                  crusher) applied after the pulse,
+%                                  expressed as a fraction of the
+%                                  slice-selection gradient area accumulated
+%                                  over rf.shape_dur; negative values rewind
+%                                  phase. Multiplies the transverse outputs
+%                                  by exp(1i*2*pi*F*T*rephase_factor), where
+%                                  T is rf.shape_dur rounded to the internal
+%                                  raster. Default: 0 if rf.use is exactly
+%                                  'refocusing', otherwise
+%                                  -(rf.shape_dur-rf.center)/rf.shape_dur
+%                                  (-0.5 for symmetric pulses), the standard
+%                                  slice-rephaser proportion.
+%     prephase_factor  [optional]  double, dimensionless. Same as
+%                                  rephase_factor but applied before the
+%                                  pulse; default 0. Pass equal nonzero pre-
+%                                  and rephase factors (e.g. 5, 5) to
+%                                  simulate a crusher pair around a
+%                                  refocusing pulse.
+%
+%   OUTPUT
+%     Six column vectors of equal length N (one entry per frequency in F):
+%     Mz_z     double, dimensionless in [-1,1], longitudinal magnetization
+%                after the pulse for unit magnetization initially along +z
+%     Mz_xy    complex, dimensionless, transverse magnetization Mx+1i*My
+%                after the pulse for unit magnetization initially along +z
+%     F        double, Hz, frequency-offset axis
+%     ref_eff  complex, dimensionless, refocusing efficiency, exactly
+%                (Mx_xy+1i*My_xy)/2; magnitude in [0,1] with 1 = ideal
+%                refocusing, phase approx. twice the effective RF phase
+%     Mx_xy    complex, dimensionless, transverse magnetization after the
+%                pulse for unit magnetization initially along +x
+%     My_xy    complex, dimensionless, same for +y
+%
+%   NOTES
+%     - rf.center is always required, also when rephase_factor is given
+%       explicitly (it is used by the internal mr.calcRfBandwidth call);
+%       structs lacking it fail with MATLAB:nonExistentField.
+%     - The refocusing default applies only if rf.use is exactly
+%       'refocusing'. The RF constructors store the 'use' string as
+%       passed, so abbreviations accepted by their validators (e.g.
+%       'ref') do not match and silently get the excitation default
+%       instead.
+%     - If rf.freqPPM or rf.phasePPM is nonzero, the PPM-to-Hz conversion
+%       fetches gamma and B0 from mr.opts() and warnings are emitted
+%       reminding the caller to set system defaults via
+%       mr.opts('setAsDefault', true); otherwise the built-in defaults
+%       (B0 = 1.5 T) are used silently.
+%     - The frequency axis spans fc +/- 2*bw with about bw points, where
+%       bw = abs(FWHM bandwidth) + abs(fc) as estimated by
+%       mr.calcRfBandwidth, so the grid spacing is approximately 4 Hz
+%       regardless of the pulse.
+%     - The pulse shape is linearly resampled to an internal raster of
+%       10 us (5/2/1 us for bw above 4/10/20 kHz) for the simulation.
+%     - ref_eff is unaffected by a symmetric crusher pair
+%       (prephase_factor = rephase_factor); the crushers only dephase the
+%       non-refocused components visible in Mx_xy and My_xy.
+%
+%   EXAMPLE
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     [rf, gz] = mr.makeSincPulse(pi/2, 'system', sys, 'Duration', 3e-3, ...
+%                                 'use', 'excitation', 'apodization', 0.4, ...
+%                                 'timeBwProduct', 4, 'SliceThickness', 5e-3);
+%     [Mz_z, Mz_xy, F] = mr.simRf(rf);
+%     z_mm = F/gz.amplitude*1e3;   % map frequency to through-slice position
+%     figure; plot(z_mm, abs(Mz_xy), z_mm, Mz_z);
+%     xlabel('through-slice position, mm'); legend('|M_x_y|', 'M_z');
+%
+%   SEE ALSO
+%     mr.calcRfBandwidth, mr.calcRfCenter, mr.calcRfPower,
+%     mr.makeSincPulse, mr.makeGaussPulse, mr.makeBlockPulse,
+%     mr.makeSLRpulse, mr.makeAdiabaticPulse, mr.makeArbitraryRf
+%
+%     The implementation was inspired by the example by Dr. Tony
+%     Stoecker (https://github.com/stoeckert/mr-simu-example-ismrm19);
+%     the algorithm was rewritten to quaternions and vectorized for
+%     performance by MZ.
 
 bw_mul=4;    % simulation bandwidth (multiplier of the pulse bandwidth)
 df=1;        % spectral resolution [Hz]
