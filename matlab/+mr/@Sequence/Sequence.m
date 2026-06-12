@@ -2218,27 +2218,89 @@ classdef Sequence < handle
         end
 
         function labels = evalLabels(obj, varargin)
-            %Evaluate Label values of the entire sequence or its part
-            %   evalLabels(seqObj) Returns the label values at the end of
-            %   the sequence. Return value of the function is the structure
-            %   'labels' with fields named after the labels used in the
-            %   sequence. Only the fiels corresponding to the lables
-            %   actually used are created.
+            %evalLabels Evaluate label values of the entire sequence or its part.
             %
-            %   evalLabels(...,'blockRange',[first last]) Evaluate label
-            %   values starting from the first specified block to the last
-            %   one.
+            %   PURPOSE
+            %     Walks the blocks of the sequence in order and applies all
+            %     label events (SET and INC, see mr.makeLabel) to a set of
+            %     counters and flags. Returns the label values at the end
+            %     of the range or, optionally, their evolution over the
+            %     sequence. The typical use is to recover the acquisition
+            %     ordering (LIN, PAR, SLC, ...) per ADC for image
+            %     reconstruction: lbl = seq.evalLabels('evolution','adc').
             %
-            %   evalLabels(...,'init',labels_struct) Evaluate labels
-            %   assuming the initial values from 'labels_struct'. Useful if
-            %   evaluating labes block-by-block.
+            %   SIGNATURES
+            %     labels = seq.evalLabels()
+            %     labels = seq.evalLabels('ParamName',value, ...)
             %
-            %   evalLabels(...,'evolution',<flag>) Evaluate labels and
-            %   return the evolution depending on the provided <flag>,
-            %   which is one of 'none','adc','label','blocks': 'blocks'
-            %   means return label values for all blocks; 'adc' - only for
-            %   blocks containig ADC objects; 'label' - only for blocks
-            %   where labels are manipulated.
+            %     All parameters are optional name/value pairs.
+            %
+            %   INPUTS
+            %     'blockRange'  [name/value]  1x2 double [first last], block
+            %                   index range to evaluate; inf means the last
+            %                   block; default [1 inf]
+            %     'init'        [name/value]  struct with initial label
+            %                   values, e.g. as returned by a previous
+            %                   evalLabels call; useful when evaluating
+            %                   labels block-by-block; default: empty (all
+            %                   labels start undefined)
+            %     'evolution'   [name/value]  char, one of 'none' (default),
+            %                   'blocks', 'adc', 'label': return final
+            %                   values only or per-block snapshots; must be
+            %                   lowercase exactly as written (see NOTES)
+            %
+            %   OUTPUT
+            %     labels  1x1 struct, one field per label encountered (plus
+            %             the fields of 'init'), named after the label,
+            %             e.g. .LIN, .SLC (see mr.getSupportedLabels);
+            %             fields appear in the order the labels are first
+            %             assigned. With 'evolution','none' each field is
+            %             the scalar value after the last block of the
+            %             range. With an evolution flag each field is a 1xN
+            %             double array of snapshots taken after each block
+            %             of interest:
+            %               'blocks'  one snapshot per block in the range
+            %               'adc'     one snapshot per block containing an
+            %                         ADC (labels of the same block are
+            %                         already applied, i.e. they affect
+            %                         that acquisition)
+            %               'label'   one snapshot per block that
+            %                         manipulates labels
+            %             Snapshots taken before a label is first touched
+            %             hold 0.
+            %
+            %   NOTES
+            %     - The 'evolution' value is validated case-insensitively
+            %       but compared verbatim afterwards: e.g. 'BLOCKS' passes
+            %       validation and then SILENTLY behaves like 'none'. Use
+            %       the exact lowercase strings.
+            %     - If an evolution flag collects fewer than two snapshots,
+            %       the conversion to arrays is skipped and the returned
+            %       scalars are the values at the END of the range, not the
+            %       single snapshot.
+            %     - INC applied to a label that has not been set before
+            %       initializes it to 0 first, so counters may be driven by
+            %       INC alone.
+            %     - If the range contains no label events (and 'init' is
+            %       empty) the result is a 1x1 struct with no fields.
+            %     - When several label events occur in one block, the order
+            %       in which they apply may differ from the addBlock
+            %       argument order; this matters only if the same label is
+            %       manipulated twice within one block.
+            %     - No error() calls; bad inputs fail with implicit MATLAB
+            %       errors: an out-of-range 'blockRange' with
+            %       MATLAB:badsubscript, an invalid 'evolution' value with
+            %       MATLAB:unrecognizedStringChoice.
+            %     - Every block in the range is reconstructed via getBlock,
+            %       so the cost grows with the length of the range.
+            %
+            %   EXAMPLE
+            %     lbl = seq.evalLabels('evolution','adc'); % value per acquisition
+            %     figure; plot(lbl.LIN); title('k-space line index per ADC');
+            %
+            %   SEE ALSO
+            %     mr.makeLabel, mr.getSupportedLabels, mr.Sequence.plot,
+            %     mr.Sequence.getBlock
             %
             validEvolutionValues = {'none','adc','label','blocks'};
             persistent parser
@@ -2315,43 +2377,104 @@ classdef Sequence < handle
 
         function sp = plot(obj, varargin)
             %plot Plot the sequence in a new figure.
-            %   plot(seqObj) Plot the sequence
             %
-            %   Generates "classical" Pulseq 6-panel sequence plot. The
-            %   panels are "ADC", "RF magnitude", "RF phase", and three
-            %   gradient axes. ADC panel additionally shows digital output
-            %   pulses (a.k.a. triggers) as green diamonds with a line
-            %   indicatin the duration of the trigger pulse and input
-            %   triggers (e.g. cardiac) as triangles with a dot at the
-            %   center. ADC panal optionally also shows evolution of data
-            %   labels. RF phase panel shows RF phase at the center of the
-            %   RF pulse as a cross.
+            %   PURPOSE
+            %     Generates the "classical" Pulseq 6-panel sequence plot:
+            %     ADC/labels/triggers, RF magnitude, RF/ADC phase, and the
+            %     three gradient axes. ADC samples are shown as red
+            %     crosses, digital output pulses as green diamonds with a
+            %     line indicating the pulse duration, input triggers (e.g.
+            %     cardiac) as blue triangles with a dot, the RF phase at
+            %     the pulse center as a blue x, and the ADC phase
+            %     (including frequency-offset rotation and phase
+            %     modulation) as blue dots. The ADC panel can additionally
+            %     show the evolution of data labels (see 'label'). Thin
+            %     wrapper around the mr.aux.SeqPlot class, which does the
+            %     actual work.
             %
-            %   plot(...,'timeRange',[start stop]) Plot the sequence
-            %   between the times specified by start and stop.
+            %   SIGNATURES
+            %     seq.plot()
+            %     seq.plot('ParamName',value, ...)
+            %     sp = seq.plot(...)
             %
-            %   plot(...,'blockRange',[first last]) Plot the sequence
-            %   starting from the first specified block to the last one.
+            %     All parameters are optional name/value pairs.
             %
-            %   plot(...,'timeDisp',unit) Display time in:
-            %   's', 'ms' or 'us'.
+            %   INPUTS
+            %     'timeRange'   [name/value]  1x2 double [start stop],
+            %                   seconds: part of the sequence to plot;
+            %                   default [0 inf]
+            %     'blockRange'  [name/value]  1x2 double [first last],
+            %                   block indices: converted to time bounds and
+            %                   intersected with 'timeRange' (it can only
+            %                   narrow the displayed range); default [1 inf]
+            %     'timeDisp'    [name/value]  char, time unit for the
+            %                   x-axes: 's' (default), 'ms' or 'us',
+            %                   lowercase exactly as written (see NOTES)
+            %     'label'       [name/value]  char, comma-separated list of
+            %                   label names, e.g. 'LIN,REP' (see
+            %                   mr.getSupportedLabels): plot the label
+            %                   values as colored dots in the ADC panel at
+            %                   each acquisition; matching is
+            %                   case-insensitive, unknown names are
+            %                   silently ignored; default: none
+            %     'showBlocks'  [name/value]  logical or numeric, default
+            %                   false: place the x-grid and tick labels at
+            %                   the block boundaries
+            %     'stacked'     [name/value]  logical or numeric, default
+            %                   false: stack all 6 panels vertically in one
+            %                   column sharing the x-axis
+            %     'showGuides'  [name/value]  logical or numeric, default
+            %                   true: add dashed red hairlines to all
+            %                   panels that follow the data cursor to help
+            %                   verifying event alignment
+            %     'hide'        [name/value]  logical or numeric, default
+            %                   false: create the figure but keep it
+            %                   invisible (e.g. for off-screen export)
             %
-            %   plot(...,'label','LIN,REP') Plot label values for ADC events:
-            %   in this example for LIN and REP labels; other valid labes are
-            %   accepted as a comma-separated list.
+            %   OUTPUT
+            %     sp  mr.aux.SeqPlot handle object, only returned if an
+            %         output is requested ('ans' is not polluted
+            %         otherwise). The handle of the created figure is the
+            %         public property sp.f.
             %
-            %   plot(...,'showBlocks',1) Plot grid and tick labels at the
-            %   block boundaries. Accepts a numeric or a boolean parameter.
+            %   SIDE EFFECTS
+            %     - Opens a new figure window on every call (existing
+            %       figures are never reused); with 'hide',true the window
+            %       stays invisible until set(sp.f,'Visible','on').
             %
-            %   plot(...,'stacked',1) Rearrange the plots such they are vertically
-            %   stacked and share the same x-axis. Accepts a numeric or a boolean
-            %   parameter.
+            %   NOTES
+            %     - Panel units: RF magnitude in Hz, RF/ADC phase in
+            %       radians, gradients in kHz/m, time in the 'timeDisp'
+            %       unit.
+            %     - 'timeDisp' is validated case-insensitively but used
+            %       verbatim: e.g. 'MS' passes validation and then fails
+            %       with MATLAB:innerdim. Other invalid values fail with
+            %       MATLAB:unrecognizedStringChoice.
+            %     - The data cursor shows a custom tip with the time, the
+            %       value, the block number and the ID and optional name of
+            %       the event under the cursor.
+            %     - Rotation extensions (mr.makeRotation) are applied
+            %       before plotting, i.e. gradients are displayed in the
+            %       rotated coordinates as played out.
+            %     - Label values displayed with 'label' are tracked from
+            %       the start of the sequence even when the display range
+            %       starts later, so the shown values are correct.
+            %     - Every block of the sequence is reconstructed via
+            %       getBlock regardless of 'timeRange'/'blockRange', so
+            %       plotting a long sequence takes time even for a narrow
+            %       display range.
+            %     - Under Octave 'stacked' and 'showBlocks' are ignored
+            %       with a warning and 'showGuides' is not implemented.
             %
-            %   plot(...,'showGuides',1) How dynamic hairline guides that follow
-            %   the data cursor to help verifying event alignment. Accepts a
-            %   numeric or a boolean parameter.
+            %   EXAMPLE
+            %     seq.plot();                       % the whole sequence
+            %     seq.plot('timeRange',[0 0.02],'timeDisp','ms','label','LIN');
+            %     sp = seq.plot('hide',true);       % create invisible ...
+            %     set(sp.f,'Visible','on');         % ... and show it later
             %
-            %   f=plot(...) Return the new figure handle.
+            %   SEE ALSO
+            %     mr.Sequence.paperPlot, mr.Sequence.calculateKspacePP,
+            %     mr.Sequence.testReport, mr.getSupportedLabels
             %
 
             if nargout == 1
@@ -2799,15 +2922,143 @@ classdef Sequence < handle
         end
 
         function [ktraj_adc, t_adc, ktraj, t_ktraj, t_excitation, t_refocusing, slicepos, t_slicepos, gw_pp, pm_adc] = calculateKspacePP(obj, varargin)
-            % calculate the k-space trajectory of the entire pulse sequence
-	        %   using piecewise-polynomial gradient wave representation
-	        %   which is much faster for simple shapes and large delays
-            %   optional parameter 'trajectory_delay' sets the compensation
-            %   factor to align ADC and gradients in the reconstruction
-            %   optional parameter 'gradient_offset' allows to simulate
-            %   background gradients or verifz spin-echo conditions
-            %   Return values: ktraj_adc, t_adc, ktraj, t_ktraj,
-            %   t_excitation, t_refocusing, slicepos
+            %calculateKspacePP Calculate the k-space trajectory of the entire pulse sequence.
+            %
+            %   PURPOSE
+            %     Computes the k-space trajectory of the sequence by
+            %     integrating the gradient waveforms, internally
+            %     represented as piecewise polynomials, which is fast for
+            %     simple shapes and large delays. The k-space vector is
+            %     reset to 0 at the center of every excitation pulse and
+            %     mirrored (k -> -k) at the center of every refocusing
+            %     pulse. Returns the trajectory at the ADC sample times
+            %     (e.g. for image reconstruction or trajectory
+            %     verification) and on a dense time grid for display; this
+            %     is the standard verification step of the demo sequences.
+            %
+            %   SIGNATURES
+            %     [ktraj_adc, t_adc, ktraj, t_ktraj, t_excitation, ...
+            %      t_refocusing, slicepos, t_slicepos, gw_pp, pm_adc] = ...
+            %         seq.calculateKspacePP()
+            %     [...] = seq.calculateKspacePP('ParamName',value, ...)
+            %
+            %     All parameters are optional name/value pairs; any number
+            %     of outputs may be requested (the demo sequences typically
+            %     use the first six).
+            %
+            %   INPUTS
+            %     'trajectory_delay'  [name/value]  seconds, scalar or 1x3
+            %                   (one value per gradient channel): shift the
+            %                   gradient waveforms by -delay relative to
+            %                   RF/ADC to emulate the gradient/acquisition
+            %                   group delay during reconstruction;
+            %                   magnitudes above 100 us trigger a warning;
+            %                   default 0
+            %     'gradient_offset'   [name/value]  Hz/m, scalar or 1x3:
+            %                   constant background gradient added to each
+            %                   channel, e.g. to simulate B0 inhomogeneity
+            %                   or to verify spin-echo conditions; channels
+            %                   without gradient events get a flat zero
+            %                   waveform so the offset still integrates;
+            %                   default 0
+            %     'blockRange'        [name/value]  1x2 double [first
+            %                   last], block range to analyze; first<1 is
+            %                   clamped to 1, last=inf means the last
+            %                   block; all output times are relative to the
+            %                   START of the range; default [1 inf]
+            %     'externalWaveformsAndTimes'  [name/value]  struct as
+            %                   returned by seq.waveforms_and_times() with
+            %                   fields gw_data, tfp_excitation,
+            %                   tfp_refocusing, t_adc and optionally
+            %                   pm_adc: reuse precomputed waveforms instead
+            %                   of recomputing them (advanced); default:
+            %                   unset
+            %
+            %   OUTPUT
+            %     ktraj_adc     3xNadc double, 1/m: k-space vectors
+            %                   [kx;ky;kz] at the ADC sample times (3x0 if
+            %                   the range contains no ADC)
+            %     t_adc         1xNadc double, seconds: ADC sample times,
+            %                   center-of-sample convention (samples
+            %                   shifted by 0.5 dwell)
+            %     ktraj         3xM double, 1/m: trajectory on the dense
+            %                   time grid; the column right before each
+            %                   excitation is set to NaN to break the
+            %                   connecting lines in plots
+            %     t_ktraj       1xM double, seconds: the dense time grid
+            %                   (waveform corners, ramps sampled on the
+            %                   gradient raster, RF centers and auxiliary
+            %                   points just before them, ADC samples, 0 and
+            %                   the total duration), rounded to 0.1 ns
+            %     t_excitation  1xNexc double, seconds: center times of all
+            %                   excitation pulses (rf.use 'excitation' or
+            %                   'undefined')
+            %     t_refocusing  1xNref double, seconds: center times of all
+            %                   refocusing pulses (rf.use 'refocusing')
+            %     slicepos      3xNexc double, meters: slice position per
+            %                   channel at each excitation, i.e. the RF
+            %                   frequency offset (including the PPM term)
+            %                   divided by the gradient amplitude at the
+            %                   pulse center; channels with a zero or no
+            %                   gradient give 0
+            %     t_slicepos    1xNexc double, seconds: same time points as
+            %                   t_excitation
+            %     gw_pp         1x3 cell of piecewise-polynomial structs
+            %                   (interp1 'pp' form): the gradient waveform
+            %                   in Hz/m over time in seconds per channel;
+            %                   empty for channels without gradient events
+            %                   (when the corresponding gradient_offset is
+            %                   zero)
+            %     pm_adc        1xNadc double, radians: per-sample ADC
+            %                   phase modulation (adc.phaseModulation),
+            %                   zeros where none is defined; only computed
+            %                   when all 10 outputs are requested; [] if
+            %                   'externalWaveformsAndTimes' was given
+            %                   without a pm_adc field
+            %
+            %     Gradients in Hz/m integrate to k-space values in 1/m
+            %     (cycles per meter), consistent with the deltak=1/FOV
+            %     convention used throughout Pulseq.
+            %
+            %   ERRORS
+            %     - a bare 'Assertion failed.' (MATLAB:assertion:failed): a
+            %       'trajectory_delay' or 'gradient_offset' vector whose
+            %       length differs from the number of gradient channels (3)
+            %
+            %   NOTES
+            %     - RF pulses with use 'inversion', 'saturation',
+            %       'preparation' or 'other' are IGNORED: they neither
+            %       reset nor mirror the trajectory and do not appear in
+            %       t_excitation/t_refocusing.
+            %     - The excitation reset also discards any k-space offset
+            %       accumulated before the first excitation; gradients
+            %       before it integrate starting from k=0 at t=0.
+            %     - RF event library quirk: addBlock de-duplicates RF
+            %       events by their numeric data only, so a pulse identical
+            %       to an earlier one except for its 'use' silently
+            %       inherits the EARLIER pulse's use; e.g. an excitation
+            %       with the same shape and timing as a previous saturation
+            %       pulse is ignored here entirely.
+            %     - A 'trajectory_delay' magnitude above 100 us (any
+            %       channel) produces the warning 'trajectory delay of
+            %       (...) us is suspiciously high'.
+            %     - A finite 'blockRange' end beyond the last block fails
+            %       with MATLAB:badsubscript.
+            %     - Works in Octave (uses ppint instead of fnint).
+            %
+            %   EXAMPLE
+            %     % the standard trajectory check of the demo sequences
+            %     [ktraj_adc, t_adc, ktraj, t_ktraj, t_excitation, t_refocusing] = ...
+            %         seq.calculateKspacePP();
+            %     figure; plot(t_ktraj, ktraj');             % k-components over time
+            %     hold on; plot(t_adc, ktraj_adc(1,:), '.'); % kx at ADC samples
+            %     figure; plot(ktraj(1,:), ktraj(2,:), 'b'); % 2D k-space trajectory
+            %     axis('equal'); hold on;
+            %     plot(ktraj_adc(1,:), ktraj_adc(2,:), 'r.');% sampling points
+            %
+            %   SEE ALSO
+            %     mr.Sequence.plot, mr.Sequence.waveforms_and_times,
+            %     mr.Sequence.testReport, mr.traj2grad
 
             persistent parser
             if isempty(parser)
