@@ -1,15 +1,136 @@
 function [grad, times, amplitudes] = makeHexagonGradientArea(channel, grad_start, grad_end, area, sys)
-% Make the shortest possible hexagonal gradien (creating an extended
-% trapezoid object) for a given area and edge values. In contrast to
-% mr.makeExtendedTrapezoidArea(), this function creates a generic
-% polynomial gradient object without a plato between the vortex2 and
-% vortex3. We expect this function to find better solutions by relaxing the
-% constraint of two vertices having the same amplitude, however, as seen in 
-% testCase_12, this objective cannot be achieved in all cases by the current 
-% implementation. 
-% Parameters and methodology are explained in mr.makeExtendedTrapezoidArea(). 
-% This function was implemented by Mehmet Emin Öztürk during his visit to
-% Freiburg with some input from Maxim Zaitsev.
+%makeHexagonGradientArea Make the shortest possible hexagonal gradient for a given area and edge values.
+%
+%   PURPOSE
+%     Find the shortest hexagonal (piecewise-linear, generally without a
+%     flat top) gradient on a given channel that starts at amplitude
+%     grad_start, ends at amplitude grad_end, and has exactly the
+%     requested area. It solves the same problem as
+%     mr.makeExtendedTrapezoidArea but relaxes the constraint that the
+%     two middle corners have the same amplitude, which is expected to
+%     allow equal or shorter solutions (not achieved in all cases; see
+%     NOTES). Typical use is gradient spoiling or rewinding that begins
+%     or ends at the plateau amplitude of an adjacent gradient. The
+%     returned struct is consumed by mr.Sequence/addBlock; the times and
+%     amplitudes outputs can also be used to compose larger shapes with
+%     mr.makeExtendedTrapezoid.
+%
+%   SIGNATURES
+%     g = mr.makeHexagonGradientArea(channel, grad_start, grad_end, area, sys)
+%     [g, times, amplitudes] = mr.makeHexagonGradientArea(...)
+%
+%     All arguments are positional; there are no name/value parameters.
+%     Although sys is declared optional in the code, omitting it or
+%     passing [] errors, because the default-system fallback calls a
+%     helper function that does not exist (see ERRORS). Always pass sys.
+%
+%   INPUTS
+%     channel     [required]  char, gradient axis: 'x', 'y' or 'z'.
+%     grad_start  [required]  double, Hz/m, gradient amplitude at the
+%                             start of the shape. If nonzero, the previous
+%                             block must end at this amplitude on the same
+%                             channel (checked by mr.Sequence/addBlock;
+%                             see EXAMPLE). Magnitude must not exceed
+%                             sys.maxGrad (validated; see ERRORS).
+%     grad_end    [required]  double, Hz/m, gradient amplitude at the end
+%                             of the shape. Same sys.maxGrad limit as
+%                             grad_start.
+%     area        [required]  double, 1/m, target total area (integral)
+%                             of the gradient, ramps included. May be
+%                             negative but not zero (validated; see
+%                             ERRORS).
+%     sys         [optional]  struct from mr.opts. Effectively required:
+%                             omitting it or passing [] errors (see
+%                             ERRORS).
+%
+%   OUTPUT
+%     grad   struct, extended-trapezoid gradient event built by
+%            mr.makeExtendedTrapezoid from the times/amplitudes below,
+%            with fields (in order returned by fieldnames):
+%       .type       char,   always 'grad'
+%       .channel    char,   'x' | 'y' | 'z'
+%       .waveform   column vector, Hz/m, corner amplitudes (the
+%                   amplitudes output as a column)
+%       .delay      double, seconds, always 0
+%       .tt         column vector, seconds, corner times (the times
+%                   output as a column)
+%       .shape_dur  double, seconds, total duration, an integer multiple
+%                   of sys.gradRasterTime
+%       .area       double, 1/m, equals the requested area (within 1e-3,
+%                   normally exact)
+%       .first      double, Hz/m, equals grad_start
+%       .last       double, Hz/m, equals grad_end
+%
+%     times       1x4 row vector, seconds, cumulative corner times
+%                 starting at 0, on the gradient raster (collapsed to
+%                 1x3 if the solver returns two coincident corner
+%                 times).
+%     amplitudes  1x4 (or 1x3) row vector, Hz/m, corner amplitudes
+%                 [grad_start corner1 corner2 grad_end]. corner1 and
+%                 corner2 generally differ (sloped middle segment, the
+%                 hexagonal shape), but depending on the inputs they can
+%                 also come out equal (flat top).
+%
+%   ERRORS
+%     - 'Unrecognized function or variable 'default_opts'.': sys was
+%       omitted or empty. The default-system fallback calls default_opts(),
+%       which is not defined anywhere, so sys must always be supplied.
+%     - 'grad_start amplitude violation (...%)': abs(grad_start) exceeds
+%       sys.maxGrad.
+%     - 'grad_end amplitude violation (...%)': abs(grad_end) exceeds
+%       sys.maxGrad.
+%     - 'Area must be nonzero; for a zero-area shape use
+%       mr.makeExtendedTrapezoid directly.': area is 0.
+%     - 'Could not find a solution for area=...': the area of the
+%       constructed gradient deviates from the request by 1e-3 or more.
+%       This is a final consistency check; it was not reachable with
+%       ordinary inputs in testing.
+%     - MATLAB:unrecognizedStringChoice (propagated from
+%       mr.makeExtendedTrapezoid): channel is not 'x', 'y', or 'z'.
+%
+%   NOTES
+%     - The search runs against derated limits 0.99*sys.maxGrad and
+%       0.99*sys.maxSlew, so the returned waveform stays inside the
+%       system specification. Edge values exactly at sys.maxGrad are
+%       nevertheless accepted and returned unchanged.
+%     - The shortest duration is found by a linear search starting from
+%       the minimal grad_start-to-grad_end ramp time, with a binary
+%       search fallback. The minimum total duration is two gradient
+%       raster periods.
+%     - The relaxed flat-top constraint is meant to make the result never
+%       longer than mr.makeExtendedTrapezoidArea's. This holds in typical
+%       cases (durations often identical; asserted by the upstream test
+%       suite for a range of inputs), but in the near-limit regime it can
+%       fail: e.g. both edges at 80% of maxGrad with a small area
+%       (500 1/m) gives 1.86 ms here vs 0.41 ms for
+%       mr.makeExtendedTrapezoidArea (see test_case_12 in
+%       tests/testMakeHexagonGradientArea.m).
+%     - grad.delay is always 0. To position the shape inside a block,
+%       set grad.delay on the returned struct afterwards.
+%
+%   EXAMPLE
+%     % Replace the ramp-down of a readout gradient with the shortest
+%     % spoiler that continues from the readout plateau and adds extra area
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     fov = 256e-3; Nx = 256; deltak = 1/fov;
+%     ro_dur = 3.2e-3; ro_spoil = 4;       % spoiling cycles per voxel
+%     gro = mr.makeTrapezoid('x', 'Amplitude', Nx*deltak/ro_dur, ...
+%         'FlatTime', ro_dur, 'system', sys);
+%     [gro1, ~] = mr.splitGradientAt(gro, gro.riseTime + gro.flatTime);
+%     groSp = mr.makeHexagonGradientArea('x', gro.amplitude, 0, ...
+%         deltak/2*Nx*ro_spoil, sys);
+%     seq = mr.Sequence(sys);
+%     seq.addBlock(gro1);    % readout: ramp-up + flat top
+%     seq.addBlock(groSp);   % spoiler continues from the plateau down to 0
+%
+%   SEE ALSO
+%     mr.makeExtendedTrapezoidArea, mr.makeExtendedTrapezoid,
+%     mr.makeTrapezoid, mr.splitGradientAt, mr.opts, mr.Sequence/addBlock
+%   
+%   Implemented by Mehmet Emin Öztürk during his visit to Freiburg
+%   with some input from Maxim Zaitsev. Parameters and methodology
+%   are explained in mr.makeExtendedTrapezoidArea.
 
     if nargin < 5 || isempty(sys)
         sys = default_opts(); % Define your default system
