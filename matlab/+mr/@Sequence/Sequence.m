@@ -1557,13 +1557,121 @@ classdef Sequence < handle
 
         function block = getBlock(obj, index, addIDs)
             %getBlock Return a block of the sequence.
-            %   b=getBlock(obj, index) Return the block specified by the
-            %   index.
             %
-            %   The block is created from the sequence data with all
-            %   events and shapes decompressed.
+            %   PURPOSE
+            %     Reconstructs and returns the block at a given index from
+            %     the internal compressed libraries, with all events and
+            %     shapes decompressed. The returned events are rebuilt
+            %     equivalents of what was stored by addBlock/setBlock (or
+            %     loaded by read), not the original structs: the values
+            %     round-trip, but field order and some bookkeeping fields
+            %     differ (see NOTES). Used for inspection and for the
+            %     read-modify-write pattern together with setBlock.
             %
-            %   See also  setBlock, addBlock
+            %   SIGNATURES
+            %     b = seq.getBlock(index)
+            %     b = seq.getBlock(index, addIDs)
+            %
+            %   INPUTS
+            %     index   [required]  1-based block index, 1 to numBlocks.
+            %             Not validated: out-of-range indices fail with
+            %             MATLAB:badsubscript.
+            %     addIDs  [optional]  logical, default false. When true
+            %             every returned event also carries its library
+            %             .id (and RF/arbitrary-gradient events their
+            %             .shapeIDs). See NOTES before combining this with
+            %             setBlock.
+            %
+            %   OUTPUT
+            %     b  struct with fields (in order returned by fieldnames):
+            %       .blockDuration  seconds, total block duration including
+            %                 any padding beyond the contained events
+            %       .rf       [] or RF event: type, signal (Hz), t (s),
+            %                 shape_dur (s), center (s), delay (s),
+            %                 freqPPM (PPM), phasePPM (PPM), freqOffset
+            %                 (Hz), phaseOffset (rad), deadTime (s),
+            %                 ringdownTime (s), use
+            %       .gx, .gy, .gz  [] or gradient event:
+            %                 trapezoid (type 'trap'): channel, amplitude
+            %                 (Hz/m), riseTime, flatTime, fallTime, delay
+            %                 (s), area, flatArea (1/m);
+            %                 arbitrary/extended (type 'grad'): channel,
+            %                 waveform (Hz/m), tt (s), area (1/m),
+            %                 shape_id, time_id, delay (s), shape_dur (s),
+            %                 first, last (Hz/m)
+            %       .adc      [] or ADC event: numSamples, dwell (s),
+            %                 delay (s), freqPPM (PPM), phasePPM (PPM),
+            %                 freqOffset (Hz), phaseOffset (rad),
+            %                 phaseModulation (rad, [] if none), deadTime
+            %                 (s), type
+            %     The following fields exist only if the block contains
+            %     such extension events (appended in this order):
+            %       .trig     trigger/output event(s), struct array if
+            %                 several: type ('trigger' or 'output'),
+            %                 channel, delay (s), duration (s)
+            %       .label    label event(s), struct array if several:
+            %                 type ('labelset' or 'labelinc'), label, value
+            %       .rfShim   type 'rfShim', shimVector (complex column,
+            %                 one entry per transmit channel)
+            %       .rotation type 'rot3D', rotQuaternion (1x4)
+            %       .softDelay  type 'softDelay', num, offset (s), factor,
+            %                 hint
+            %
+            %   ERRORS
+            %     - 'mr.decompressShape() failed for shapeId %d': corrupted
+            %       shape-library content
+            %     The remaining error() calls ('unsupported trigger event
+            %     type', 'Only one RF shim extension object per block is
+            %     allowed', 'Only one rotation extension object per block
+            %     is allowed', 'Only one soft delay extension object per
+            %     block is allowed') guard against inconsistent library
+            %     content that cannot be produced through addBlock or
+            %     setBlock.
+            %
+            %   NOTES
+            %     - Round-trip asymmetries vs the original mr.make*
+            %       structs: field order generally differs; trapezoids
+            %       lose .first/.last; arbitrary gradients gain
+            %       .shape_id/.time_id and their .area is recomputed from
+            %       the stored waveform; adc.deadTime is filled from the
+            %       CURRENT seq.sys.adcDeadTime rather than from stored
+            %       data.
+            %     - Pure delay blocks (mr.makeDelay) come back with NO
+            %       event at all: since Pulseq v1.4 delays are not stored
+            %       as events, the time is visible only in .blockDuration.
+            %       The same holds for the padding of blocks created with
+            %       an explicit duration argument.
+            %     - Arbitrary gradients sampled on the regular raster are
+            %       returned with mid-raster sample times
+            %       tt = ((1:N)-0.5)*gradRasterTime.
+            %     - rf.use is returned as the canonical full name from
+            %       mr.getSupportedRfUse (e.g. 'excitation'), regardless
+            %       of the spelling passed to the maker function.
+            %     - The rfShim shimVector is rebuilt from the stored
+            %       (magnitude, phase) pairs with phase in radians, so
+            %       amplitudes and phases round-trip unchanged through
+            %       addBlock/getBlock.
+            %     - addIDs=true is meant for low-level use (event reuse,
+            %       file writing). Do NOT modify events carrying .id and
+            %       write them back: setBlock stores such events by id and
+            %       silently ignores the modified struct content (see help
+            %       mr.Sequence.setBlock).
+            %
+            %   EXAMPLE
+            %     % continues the example from help mr.Sequence.addBlock:
+            %     % inspect the readout block and count ADC blocks
+            %     b = seq.getBlock(3);
+            %     fprintf('readout: %d samples, dwell %g us\n', ...
+            %             b.adc.numSamples, 1e6*b.adc.dwell);
+            %     nRO = 0;
+            %     for iB = 1:length(seq.blockDurations)
+            %         b = seq.getBlock(iB);
+            %         if ~isempty(b.adc), nRO = nRO+1; end
+            %     end
+            %
+            %   SEE ALSO
+            %     mr.Sequence.setBlock, mr.Sequence.addBlock,
+            %     mr.Sequence.getRawBlockContentIDs, mr.decompressShape
 
             if nargin < 3
                 addIDs=false;
