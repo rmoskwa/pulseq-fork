@@ -1,10 +1,124 @@
 function [grad, times, amplitudes] = makeExtendedTrapezoidArea(channel, grad_start, grad_end, area, sys)
-% Make the shortest possible extended trapezoid for a given area and edge values
-% This version is the one with the fixed flat top and was derived from the
-% corresponding PyPulseq version by Mehmet Emin Öztürk. This implementation
-% is both faster and more accurate than the previous one and it runs in Octave.
-% Main methodology in explained in Python version
-% Some variable names might also be different
+%makeExtendedTrapezoidArea Make the shortest possible extended trapezoid for a given area and edge values.
+%
+%   PURPOSE
+%     Find the shortest-duration extended trapezoid (piecewise-linear)
+%     gradient on a given channel that starts at amplitude grad_start,
+%     ends at amplitude grad_end, and has exactly the requested area.
+%     Typical use is gradient spoiling or rewinding that begins or ends
+%     at the plateau amplitude of an adjacent readout or refocusing
+%     gradient, so no time is wasted ramping to zero and back (see
+%     writeMPRAGE.m, writePRESS.m, writeSemiLaser.m in demoSeq). The
+%     returned struct is consumed by mr.Sequence/addBlock; the times and
+%     amplitudes outputs can also be used to compose larger shapes with
+%     mr.makeExtendedTrapezoid.
+%
+%   SIGNATURES
+%     g = mr.makeExtendedTrapezoidArea(channel, grad_start, grad_end, area, sys)
+%     [g, times, amplitudes] = mr.makeExtendedTrapezoidArea(...)
+%
+%     All arguments are positional; there are no name/value parameters.
+%     Although sys is declared optional in the code, omitting it or
+%     passing [] errors, because the default-system fallback calls a
+%     helper function that does not exist (see ERRORS). Always pass sys.
+%
+%   INPUTS
+%     channel     [required]  char, gradient axis: 'x', 'y' or 'z'.
+%     grad_start  [required]  double, Hz/m, gradient amplitude at the
+%                             start of the shape. If nonzero, the previous
+%                             block must end at this amplitude on the same
+%                             channel (checked by mr.Sequence/addBlock;
+%                             see EXAMPLE).
+%     grad_end    [required]  double, Hz/m, gradient amplitude at the end
+%                             of the shape.
+%     area        [required]  double, 1/m, target total area (integral)
+%                             of the gradient, ramps included. May be
+%                             negative or zero, except that area=0
+%                             combined with equal nonzero edge values
+%                             errors (see ERRORS).
+%     sys         [optional]  struct from mr.opts. Effectively required:
+%                             omitting it or passing [] errors (see
+%                             ERRORS).
+%
+%   OUTPUT
+%     grad   struct, extended-trapezoid gradient event built by
+%            mr.makeExtendedTrapezoid from the times/amplitudes below,
+%            with fields (in order returned by fieldnames):
+%       .type       char,   always 'grad'
+%       .channel    char,   'x' | 'y' | 'z'
+%       .waveform   column vector, Hz/m, corner amplitudes (the
+%                   amplitudes output as a column)
+%       .delay      double, seconds, always 0
+%       .tt         column vector, seconds, corner times (the times
+%                   output as a column)
+%       .shape_dur  double, seconds, total duration, an integer multiple
+%                   of sys.gradRasterTime
+%       .area       double, 1/m, equals the requested area (within 1e-3,
+%                   normally exact)
+%       .first      double, Hz/m, equals grad_start
+%       .last       double, Hz/m, equals grad_end
+%
+%     times       1x3 or 1x4 row vector, seconds, cumulative corner times
+%                 starting at 0, on the gradient raster: [0 rampUp
+%                 rampDown] for triangular solutions, [0 rampUp flat
+%                 rampDown] when a flat top is needed.
+%     amplitudes  1x3 or 1x4 row vector, Hz/m, corner amplitudes
+%                 [grad_start plateau (plateau) grad_end].
+%
+%   ERRORS
+%     - 'Unrecognized function or variable 'default_opts'.': sys was
+%       omitted or empty. The default-system fallback calls default_opts(),
+%       which is not defined anywhere, so sys must always be supplied.
+%     - 'Could not find a solution for area=...': the area of the
+%       constructed gradient deviates from the request by 1e-3 or more.
+%       This is a final consistency check; the solver computes the plateau
+%       amplitude algebraically, so the area normally matches exactly and
+%       this error was not reachable with ordinary inputs in testing.
+%     - MATLAB:unrecognizedStringChoice (propagated from
+%       mr.makeExtendedTrapezoid): channel is not 'x', 'y', or 'z'.
+%     - MATLAB:pmaxsize ('Requested array exceeds the maximum possible
+%       variable size.'): observed for area=0 when grad_start equals a
+%       nonzero grad_end; the internal search vector grows without bound.
+%
+%   NOTES
+%     - The search runs against derated limits 0.99*sys.maxGrad and
+%       0.99*sys.maxSlew, so the returned waveform stays strictly inside
+%       the system specification (unlike mr.makeTrapezoid, which uses the
+%       limits at 100%).
+%     - The shortest duration is found by a linear search starting from
+%       the minimal grad_start-to-grad_end ramp time, with a binary
+%       search fallback for difficult cases. The minimum total duration
+%       is two gradient raster periods.
+%     - grad_start and grad_end themselves are not checked against
+%       sys.maxGrad; only the computed plateau amplitude is. Edge values
+%       beyond the system limit are currently accepted silently.
+%     - grad.delay is always 0. To position the shape inside a block,
+%       set grad.delay on the returned struct afterwards.
+%     - Derived from the corresponding PyPulseq implementation by
+%       Mehmet Emin Öztürk (the version with the fixed flat top); it is
+%       faster and more accurate than the previous MATLAB implementation
+%       and also runs in Octave. The methodology is explained in the
+%       Python version; some variable names differ.
+%
+%   EXAMPLE
+%     % Replace the ramp-down of a readout gradient with the shortest
+%     % spoiler that continues from the readout plateau and adds extra area
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     fov = 256e-3; Nx = 256; deltak = 1/fov;
+%     ro_dur = 3.2e-3; ro_spoil = 4;       % spoiling cycles per voxel
+%     gro = mr.makeTrapezoid('x', 'Amplitude', Nx*deltak/ro_dur, ...
+%         'FlatTime', ro_dur, 'system', sys);
+%     [gro1, ~] = mr.splitGradientAt(gro, gro.riseTime + gro.flatTime);
+%     groSp = mr.makeExtendedTrapezoidArea('x', gro.amplitude, 0, ...
+%         deltak/2*Nx*ro_spoil, sys);
+%     seq = mr.Sequence(sys);
+%     seq.addBlock(gro1);    % readout: ramp-up + flat top
+%     seq.addBlock(groSp);   % spoiler continues from the plateau down to 0
+%
+%   SEE ALSO
+%     mr.makeExtendedTrapezoid, mr.makeTrapezoid, mr.splitGradientAt,
+%     mr.makeHexagonGradientArea, mr.opts, mr.Sequence/addBlock
 
     if nargin < 5 || isempty(sys)
         sys = default_opts(); % Define your default system
