@@ -1086,23 +1086,93 @@ classdef Sequence < handle
         %events in the libraries. These can be detected and pruned.
         function setBlock(obj, index, varargin)
             %setBlock Replace or add sequence block.
-            %   setBlock(obj, index, bStruct) Replace block at index with new
-            %   block provided as block structure.
             %
-            %   setBlock(obj, index, e1, e2, ...) Create a new block from
-            %   events and store at position given by index.
+            %   PURPOSE
+            %     Stores a block of events at a given block index, replacing
+            %     the block that was there. setBlock is the engine behind
+            %     addBlock (addBlock is setBlock at index
+            %     length(seq.blockEvents)+1); the accepted event types, the
+            %     duration accounting, the per-block limits and the shared
+            %     error conditions are documented in help
+            %     mr.Sequence.addBlock and are not repeated here. The
+            %     typical direct use of setBlock is the read-modify-write
+            %     pattern: fetch a block with getBlock, change an event,
+            %     write it back.
             %
-            %   setBlock(obj, index, duration, e1, e2, ...) Create a new
-            %   block with the given predefined duration populated with
-            %   events e1, e2, etc. and store at position given by index.
-            %   If the duration of any of the events exceeds the desired
-            %   duration an error will be thrown.
+            %   SIGNATURES
+            %     seq.setBlock(index, e1, e2, ...)            % block from events
+            %     seq.setBlock(index, duration, e1, e2, ...)  % require a duration
+            %     seq.setBlock(index, blockStruct)            % e.g. from getBlock
+            %     seq.setBlock(index, ..., 'roundUpBlockDuration')
             %
-            %   The block or events are provided in uncompressed form and
-            %   will be stored in the compressed, non-redundant internal
-            %   libraries.
+            %   INPUTS
+            %     index        [required]  1-based block index. 1 to
+            %                  numBlocks replaces an existing block;
+            %                  numBlocks+1 appends (same as addBlock).
+            %                  Larger values do not work reliably (see
+            %                  NOTES).
+            %     e1, e2, ...  [required]  events, cell arrays or a block
+            %                  struct, as documented in help
+            %                  mr.Sequence.addBlock.
+            %     duration, 'roundUpBlockDuration'  [optional]  as in
+            %                  addBlock.
             %
-            %   See also  getBlock, addBlock
+            %   OUTPUT
+            %     none: the sequence object is modified in place.
+            %
+            %   SIDE EFFECTS
+            %     - seq.blockEvents{index} and seq.blockDurations(index) are
+            %       overwritten. The replaced block's events remain stored
+            %       in the internal libraries.
+            %     - When setBlock is called out of order (any index other
+            %       than the one following the last block that was set),
+            %       the gradient-continuity state is recomputed from the
+            %       last preceding block with nonzero duration, and the
+            %       warning mr:fixmePreviousRotationExtension is emitted
+            %       ('FIXME: need rotation extension of the previous
+            %       non-zero block here...'). The recomputation ignores a
+            %       rotation extension that the preceding block may carry,
+            %       so for rotated gradient blocks the continuity check may
+            %       compare amplitudes in the wrong coordinate system.
+            %
+            %   ERRORS
+            %     All error conditions listed in help mr.Sequence.addBlock
+            %     apply unchanged; the gradient-continuity errors check the
+            %     connection to the block PRECEDING index.
+            %
+            %   NOTES
+            %     - Replacing a block does not re-validate the FOLLOWING
+            %       block: if block index ended at a nonzero gradient
+            %       amplitude that block index+1 continues from, replacing
+            %       it with an incompatible block succeeds silently. The
+            %       break is caught later by seq.checkTiming ('...gradient's
+            %       start value ... differs from the previous block end
+            %       value').
+            %     - Do not write a block back with stale event IDs: blocks
+            %       fetched with getBlock(index, true) carry .id fields,
+            %       and setBlock stores events by their .id WITHOUT looking
+            %       at the (possibly modified) struct content, silently
+            %       discarding any modification. Use the default
+            %       getBlock(index) (no IDs) for read-modify-write.
+            %     - index beyond numBlocks+1: if the new block has nonzero
+            %       duration this fails with an unhandled MATLAB:badsubscript
+            %       error from inside the gradient checks; a zero-duration
+            %       block (e.g. label only) silently creates a gap of empty
+            %       zero-duration blocks. Avoid both.
+            %     - The gradient-continuity check compares against the last
+            %       preceding block with NONZERO duration, so connections
+            %       carry across intervening zero-duration blocks (e.g.
+            %       label-only blocks).
+            %
+            %   EXAMPLE
+            %     % retrospectively change the RF phase of block 1
+            %     % (continues the example from help mr.Sequence.addBlock)
+            %     b1 = seq.getBlock(1);            % no IDs: see NOTES
+            %     b1.rf.phaseOffset = pi/2;
+            %     seq.setBlock(1, b1);             % write the block back
+            %
+            %   SEE ALSO
+            %     mr.Sequence.addBlock, mr.Sequence.getBlock, mr.block2events
 
             % Convert block structure to cell array of events
             varargin=mr.block2events(varargin);
