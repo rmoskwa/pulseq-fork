@@ -1,14 +1,78 @@
 function write(obj,filename,create_signature)
-%WRITE Write sequence to file.
-%   WRITE(seqObj, filename) Write the sequence data to the given
-%   filename using the open file format for MR sequences.
+%write Write the sequence to file in the open Pulseq format.
 %
-%   Examples:
-%   Write the sequence file to the my_sequences directory
+%   PURPOSE
+%     Serializes the sequence to a human-readable text .seq file in the
+%     open Pulseq file format (https://pulseq.github.io/): a [BLOCKS]
+%     table referencing de-duplicated event definitions in the [RF],
+%     [GRADIENTS], [TRAP], [ADC], [EXTENSIONS] and [SHAPES] sections,
+%     preceded by [VERSION] and [DEFINITIONS]. This file is what scanner
+%     interpreters and simulators consume. By default the file is signed
+%     with an MD5 hash appended as a [SIGNATURE] section.
 %
-%       write(seqObj,'my_sequences/gre.seq')
+%   SIGNATURES
+%     seq.write(filename)
+%     seq.write(filename, create_signature)
 %
-% See also  read
+%   INPUTS
+%     filename          [required]  char, output file name or path. An
+%                       existing file is overwritten without warning.
+%     create_signature  [optional]  logical, default true: append a
+%                       [SIGNATURE] section with the MD5 hash of the file
+%                       content and store the hash in the object.
+%
+%   OUTPUT
+%     none: the .seq file is (over)written.
+%
+%   SIDE EFFECTS
+%     - With create_signature=true the object properties signatureType
+%       ('md5'), signatureFile ('text') and signatureValue (hex hash
+%       string) are updated; with false they are left untouched.
+%     - If the sequence uses rotation extensions, 'ROTATIONS' is appended
+%       to the 'RequiredExtensions' definition (the change is visible via
+%       seq.getDefinition afterwards and is written to the file).
+%
+%   ERRORS
+%     - 'Cannot open file: %s': filename cannot be opened for writing
+%       (bad path, no permission)
+%     - a bare 'Assertion failed.' (MATLAB:assertion:failed): a block
+%       duration is not a multiple of sys.blockDurationRaster (relative
+%       tolerance 1e-6). Run seq.checkTiming beforehand to get a readable
+%       report of the offending block instead ('block duration is not
+%       aligned to the blockDurationRaster').
+%
+%   NOTES
+%     - write does NOT validate the sequence and does NOT set the
+%       'TotalDuration' definition: call seq.checkTiming first (all demo
+%       sequences do), otherwise the file is written without
+%       TotalDuration.
+%     - The [VERSION] section always carries the toolbox's CURRENT output
+%       file-format version (mr.aux.version('output')), not the version
+%       stored in the object: re-writing a sequence loaded from an
+%       older-version .seq upgrades it to the current format.
+%     - [DEFINITIONS] are written in alphabetical key order, numeric
+%       values with %.9g precision, char values as-is.
+%     - Units in the file differ from the in-memory event structs:
+%       delays, durations and trapezoid timing in us, ADC dwell in ns,
+%       amplitudes in Hz and Hz/m, phases in rad, block durations in
+%       multiples of blockDurationRaster; the rf 'use' is stored as its
+%       initial letter only.
+%     - The MD5 hash covers the file exactly as it was before the
+%       signature was appended. The appended chunk begins with a newline
+%       character, so to re-compute or verify the hash the file must be
+%       cut right before the newline that precedes '[SIGNATURE]'.
+%
+%   EXAMPLE
+%     % the standard export pattern of the demo sequences
+%     seq.setDefinition('FOV', [0.256 0.256 0.005]); % meters
+%     seq.setDefinition('Name', 'gre');
+%     [ok, report] = seq.checkTiming();
+%     assert(ok, [report{:}]);
+%     seq.write('gre.seq');
+%
+%   SEE ALSO
+%     mr.Sequence.read, mr.Sequence.checkTiming, mr.Sequence.writeBinary,
+%     mr.Sequence.setDefinition, mr.Sequence.install
 
 if (nargin<3)
     create_signature=true;
