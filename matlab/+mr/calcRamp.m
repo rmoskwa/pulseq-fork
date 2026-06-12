@@ -1,46 +1,133 @@
 function [kout, success] = calcRamp(k0,kend,varargin)
+%calcRamp Join two points in 3D k-space in minimal time within gradient limits.
 %
-% the aim of joink is to join the points k0 and kend in three-dimensional
-% k-space in minimal time, observing the gradient and slew limits, and the
-% gradient strength G0 before k0(:,2) and Gend after kend(:,1)
+%   PURPOSE
+%     Compute a short connection between two points in three-dimensional
+%     k-space, observing the gradient and slew-rate limits as well as the
+%     gradient strength G0 before the connection and Gend after it (both
+%     implied by the input point pairs). With a fixed gradient raster this
+%     is a discrete problem with an a priori unknown number of steps, so
+%     the function tries 0 intermediate points, then 1, 2, ..., up to
+%     'MaxPoints', and returns the first connection that satisfies all
+%     conditions. Used by mr.addRamps to prepend/append ramp-up and
+%     ramp-down segments to arbitrary k-space trajectories; the returned
+%     points are typically differentiated into a gradient waveform and
+%     turned into an event with mr.makeArbitraryGrad.
 %
-% In the context of a fixed gradient dwell time this is a discrete problem
-% with an a priori unknown number of discretization steps. Therefore joink
-% tries out the optimization with 0 steps, then 1 step, and so on, until
-% all conditions can be fulfilled, thus yielding a short connection
+%   SIGNATURES
+%     [kout, success] = mr.calcRamp(k0, kend)           % mr.opts() defaults
+%     [kout, success] = mr.calcRamp(k0, kend, system)   % system positional
+%     [kout, success] = mr.calcRamp(k0, kend, 'system', system)  % name/value
+%     [kout, success] = mr.calcRamp(k0, kend, ..., 'MaxPoints', 100, ...
+%                          'maxGrad', g, 'maxSlew', s, 'gradOversampling', tf)
 %
-% N.B. The connection found this way is not necessarily always the shortest
-% (there are some counterexamples) but still quite short. Improvements
-% possible.
+%     The connection runs from k0(:,2) to kend(:,1). The second column of
+%     k0 minus the first, divided by the gradient raster time, defines the
+%     entry gradient G0; kend likewise defines the exit gradient Gend.
+%     Parameter names are case-insensitive.
 %
-% Usage: [kout success] = joink(k0,kend,MaxGrad,MaxSlew,GradDwell,MaxPoints)
+%   INPUTS
+%     k0          [required]    double [3,2], 1/m: the two k-space points
+%                               immediately BEFORE the connection, one
+%                               raster period apart; they define the entry
+%                               gradient G0 = (k0(:,2)-k0(:,1))/raster in
+%                               Hz/m. Sizes are not validated (see NOTES).
+%     kend        [required]    double [3,2], 1/m: the two k-space points
+%                               immediately AFTER the connection, defining
+%                               the exit gradient Gend in the same way.
+%     system      [optional]    struct from mr.opts; defaults to mr.opts()
+%                               if omitted (passing [] explicitly is
+%                               rejected by the parser). Supplies maxGrad
+%                               (Hz/m), maxSlew (Hz/m/s) and gradRasterTime
+%                               (seconds).
+%     'MaxPoints' [name/value]  double, maximum number of intermediate
+%                               points to try, default 500. Also sets the
+%                               MATLAB recursion limit to MaxPoints+10
+%                               during the search (see SIDE EFFECTS), so
+%                               keep it at a reasonable order of magnitude.
+%     'maxGrad'   [name/value]  double, Hz/m: overrides system.maxGrad when
+%                               positive; zero or negative values are
+%                               silently ignored. Scalar to limit the total
+%                               gradient vector, or [3,1] column vector for
+%                               per-axis limits (then 'maxSlew' must be a
+%                               [3,1] column too, and all elements must be
+%                               positive for the override to take effect).
+%                               Default 0 (use the system value).
+%     'maxSlew'   [name/value]  double, Hz/m/s: overrides system.maxSlew
+%                               when positive, same convention. Default 0.
+%     'gradOversampling' [name/value]  logical, default false: when true
+%                               the connection is computed on half the
+%                               gradient raster (system.gradRasterTime/2);
+%                               input point pairs and output points are
+%                               then spaced at this half raster (see
+%                               NOTES). Numeric 1/0 is rejected by the
+%                               parser (validator islogical).
 %
-% [kout]      connecting k-space points without k0 and kend, size = [3,Nt],
-%             where Nt = number of steps between k0 and kend.
-%             k-space units: 1/m
+%   OUTPUT
+%     kout     double [3,Nt], 1/m: the intermediate k-space points of the
+%              connection, one (possibly oversampled) raster period apart,
+%              EXCLUDING the endpoints k0(:,2) and kend(:,1). Nt == 0 when
+%              the direct one-step connection already satisfies the
+%              limits. When success == 0, kout is NOT empty but contains
+%              the last attempted, infeasible connection (see NOTES).
+%     success  logical flag: true (1) if a connection satisfying all
+%              limits was found with at most MaxPoints points, false (0)
+%              otherwise (double 0 on the early exit described in NOTES).
 %
-% [success]   a flag indicating if a solution was found with up to
-%             MaxPoints k-space points: success (1), no solution (0)
+%   ERRORS
+%     - 'Input value MaxGrad or MaxSlew in invalid format.': the effective
+%       maxGrad/maxSlew pair (after the name/value overrides) is neither
+%       two [1,1] scalars nor two [3,1] column vectors; e.g. one scalar
+%       and one vector, or [1,3] row vectors.
 %
-% [k0]        Two preceding points in k-space, size = [3,2]. From these
-%             points, the starting gradient will be calculated.
+%   SIDE EFFECTS
+%     - Sets the MATLAB root RecursionLimit to MaxPoints+10 for the
+%       duration of the search and restores it when the function exits,
+%       whether normally or with an error. (On Octave the recursion limit
+%       is not touched.)
 %
-% [kend]      Two following points in k-space, size = [3,2]. From these
-%             points, the target gradient will be calculated.
+%   NOTES
+%     - The connection found is short but not necessarily the shortest
+%       possible (counterexamples exist).
+%     - Always check 'success' before using kout: after an unsuccessful
+%       search kout holds the last attempted connection ([3,MaxPoints]),
+%       which violates the limits. Exception: if G0 or Gend already
+%       exceeds maxGrad the search is skipped and kout is [3,0], with
+%       success = 0 (class double in this case, logical otherwise).
+%     - With scalar limits the constraints apply to the NORM of the
+%       gradient and slew-rate vectors (total vector limited mode); with
+%       [3,1] limits each axis is constrained independently
+%       (componentwise limited mode).
+%     - 'gradOversampling' changes the interpretation of the INPUTS as
+%       well: the point pairs in k0/kend are taken to be half a raster
+%       period apart, so point pairs constructed on the full raster imply
+%       doubled G0/Gend (which may immediately exceed maxGrad).
+%     - The 'maxGrad'/'maxSlew' overrides use the same internal units as
+%       the system limits (Hz/m, Hz/m/s); no unit conversion is performed
+%       (use mr.convert if needed).
+%     - k0/kend sizes are not validated; a wrong-sized input fails with a
+%       MATLAB indexing error such as 'Index in position 2 exceeds array
+%       bounds.'
+%     - Caches an inputParser in a persistent variable for performance.
 %
-% [MaxGrad]   maximum total vector gradient strength, size = [1,1]
-%    or
-% [MaxGrad]   maximum gradient strength per coordinate, size = [3,1]
+%   EXAMPLE
+%     % Combined prephaser + ramp-up: connect the resting state (k-space
+%     % origin, zero gradient) to the start of a readout at kx = -kmax
+%     % moving along +x at 80% of the maximum gradient.
+%     sys = mr.opts('MaxGrad', 30, 'GradUnit', 'mT/m', ...
+%                   'MaxSlew', 170, 'SlewUnit', 'T/m/s');
+%     grt = sys.gradRasterTime;
+%     Nx = 256;  fov = 256e-3;  deltak = 1/fov;  kmax = Nx/2*deltak;
+%     G = 0.8*sys.maxGrad;                      % readout gradient, Hz/m
+%     k0   = zeros(3,2);                        % at rest at the origin
+%     kend = [-kmax -kmax+G*grt; 0 0; 0 0];     % readout start, moving +x
+%     [kout, success] = mr.calcRamp(k0, kend, sys);
+%     assert(success == 1);                     % 76 intermediate points
+%     ktraj = [k0(:,2) kout kend];              % connected path, 1/m
+%     gx = diff(ktraj(1,:))/grt;                % gradient waveform, Hz/m
 %
-% [MaxSlew]   maximum total vector slew rate, size = [1,1],
-%    or
-% [MaxSlew]   maximum slew rate per coordinate, size = [3,1]
-%             all slew units: T/(m*s)
-%
-% [GradDwell] time between two k-space points, size = [1,1], unit: s
-%
-% [MaxPoints] maximum number of k-space points to be used in connecting k0
-%             with kend. Keep at a reasonable order of magnitude!
+%   SEE ALSO
+%     mr.addRamps, mr.traj2grad, mr.makeArbitraryGrad, mr.opts
 %
 
 persistent parser
