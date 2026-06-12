@@ -1,35 +1,138 @@
 classdef Sequence < handle
-    % Sequence   Generate sequences and read/write sequence files.
-    % This class defines properties and methods to define a complete
-    % MR sequence including RF pulses, gradients, ADC events, etc.
+    %Sequence Generate sequences and read/write sequence files.
     %
-    % The class provides an implementation of the open MR sequence format
-    % defined by the Pulseq project.
-    %   See http://pulseq.github.io/
+    %   PURPOSE
+    %     Container for a complete MR pulse sequence. A Sequence object is
+    %     assembled block by block from events created by the mr.make*
+    %     functions (RF pulses, gradients, ADC readouts, triggers, labels),
+    %     validated against the system timing limits, and exported to a .seq
+    %     file in the open Pulseq format consumed by scanner interpreters
+    %     and simulators. This class implements the Pulseq specification,
+    %     see https://pulseq.github.io/
     %
-    % Sequence Properties:
-    %    definitions - A list of custom definitions
+    %   CONSTRUCTION
+    %     seq = mr.Sequence()       % system limits from mr.opts() defaults
+    %     seq = mr.Sequence(sys)    % system limits sys created with mr.opts
     %
-    % Sequence Methods:
-    %    read - Load sequence from open MR sequence format
-    %    write - Write sequence to open MR sequence format
+    %     Sequence is a handle class: methods modify the object in place,
+    %     and assigning it to another variable aliases the same sequence
+    %     instead of copying it. See help mr.Sequence.Sequence for details
+    %     on construction.
     %
-    % Sequence Static Methods:
-    %    makeTrapezoid - Create a trapezoid gradient structure
+    %   TYPICAL LIFECYCLE
+    %     1. sys = mr.opts(...)           define hardware limits
+    %     2. seq = mr.Sequence(sys)       create an empty sequence
+    %     3. mr.make* functions           create RF/gradient/ADC events
+    %     4. seq.addBlock(e1, e2, ...)    append blocks of simultaneous events
+    %     5. seq.checkTiming()            validate timing against sys
+    %     6. seq.setDefinition(...)       add metadata ('FOV', 'Name', ...)
+    %     7. seq.write('out.seq')         export in the Pulseq file format
     %
-    % Examples:
+    %   PROPERTIES (read-only)
+    %     sys                  struct, system limits passed at construction
+    %                          (see mr.opts)
+    %     rfRasterTime         seconds, raster of RF shape samples
+    %     gradRasterTime       seconds, raster of gradient shapes
+    %     adcRasterTime        seconds, raster of the ADC dwell time
+    %     blockDurationRaster  seconds, raster of block durations
+    %     definitions          containers.Map of [DEFINITIONS] entries
+    %                          written to the .seq file
+    %     blockDurations       1xN double, seconds, duration of each block
+    %     blockEvents          internal per-block event table (event IDs)
     %
-    % To read a sequence from file:
-    %     read(seqObj,'my_sequences/gre.seq');
+    %   METHODS
+    %     Run help mr.Sequence.<method> for the individual help pages.
+    %     Sequence assembly:
+    %       addBlock           append a block of simultaneously played events
+    %       setBlock           replace or add the block at a given index
+    %       getBlock           return the block at an index, events decompressed
+    %       findBlockByTime    index of the block playing out at a given time
+    %     Timing and validation:
+    %       checkTiming        check all blocks against raster and dead-time rules
+    %       duration           total duration, block count and event counts
+    %       testReport         text report: timing, k-space, gradient analysis
+    %     Metadata (definitions):
+    %       setDefinition      set a [DEFINITIONS] entry, e.g. 'FOV', 'Name'
+    %       getDefinition      return a definition value by key
+    %       copyDefinitions    copy all definitions from another sequence
+    %       addTRID            add a GE-style TRID segment label by name
+    %     File input/output:
+    %       write              write the sequence to a .seq file (Pulseq text format)
+    %       read               load a .seq file into this object
+    %       writeBinary        write the binary .bseq variant of the format
+    %       readBinary         load a binary .bseq file
+    %       write_v141         write the legacy v1.4.1 text format
+    %       install            copy the exported file to a scanner
+    %     Analysis and visualization:
+    %       plot               interactive plot of the sequence
+    %       paperPlot          publication-style sequence diagram
+    %       calculateKspacePP  k-space trajectory via piecewise-polynomial gradients
+    %       waveforms_and_times  gradient/RF waveforms as time-amplitude pairs
+    %       calcRfPower        relative RF power, energy and rms amplitude
+    %       calcPNS            peripheral nerve stimulation prediction (SAFE model)
+    %       calcMomentsBtensor gradient moments and b-tensor
+    %       gradSpectrum       gradient waveform frequency spectra
+    %       sound              audio rendering of the sequence
+    %     Labels and soft delays:
+    %       evalLabels         evaluate counter/flag label values over the sequence
+    %       autoLabel          derive labels automatically from k-space analysis
+    %       applySoftDelay     apply soft-delay inputs, adjusting block durations
+    %       getDefaultSoftDelayValues  collect soft-delay defaults, check consistency
+    %     Gradient manipulation:
+    %       modGradAxis        scale or invert all gradients along one axis
+    %       flipGradAxis       invert all gradients along one axis
+    %     Advanced (rarely called directly):
+    %       registerRfEvent, registerGradEvent, registerAdcEvent and the
+    %       other register*Event methods store events in the internal
+    %       libraries and return their IDs; events carrying a pre-registered
+    %       .id are reused by addBlock/setBlock without re-registration.
+    %       getRawBlockContentIDs returns the raw event-ID table of a block.
     %
-    % To plot a sequence:
-    %     plot(seqObj)
+    %   NOTES
+    %     - addBlock/setBlock copy event data into internal compressed
+    %       libraries. Changing a local event struct afterwards does not
+    %       alter blocks already added; add the event again to use the new
+    %       values (this is how demo sequences vary rf.phaseOffset in a
+    %       loop).
+    %     - The duration of a block is the maximum of its events' total
+    %       durations (including their delays and dead times). Blocks play
+    %       out strictly back to back; there are no implicit gaps.
+    %     - The constructor presets the four raster-time [DEFINITIONS]. By
+    %       convention sequences also set 'FOV' (in meters) and 'Name'
+    %       before writing; some scanner interpreters use them.
     %
-    % See also   demoRead.m, demoWrite.m
-    % Examples defining an MRI sequence and reading/writing files
+    %   EXAMPLE
+    %     % a minimal single-line gradient-echo acquisition, start to finish
+    %     sys = mr.opts('MaxGrad', 22, 'GradUnit', 'mT/m', ...
+    %                   'MaxSlew', 120, 'SlewUnit', 'T/m/s', ...
+    %                   'rfRingdownTime', 20e-6, 'rfDeadTime', 100e-6, ...
+    %                   'adcDeadTime', 10e-6);
+    %     seq = mr.Sequence(sys);
+    %     fov = 256e-3; Nx = 128; sliceThickness = 3e-3;
+    %     [rf, gz] = mr.makeSincPulse(10*pi/180, sys, 'Duration', 3e-3, ...
+    %         'SliceThickness', sliceThickness, 'apodization', 0.42, ...
+    %         'timeBwProduct', 4, 'use', 'excitation');
+    %     deltak = 1/fov;
+    %     gx = mr.makeTrapezoid('x', sys, 'FlatArea', Nx*deltak, 'FlatTime', 3.2e-3);
+    %     adc = mr.makeAdc(Nx, sys, 'Duration', gx.flatTime, 'Delay', gx.riseTime);
+    %     gxPre = mr.makeTrapezoid('x', sys, 'Area', -gx.area/2, 'Duration', 1e-3);
+    %     gzReph = mr.makeTrapezoid('z', sys, 'Area', -gz.area/2, 'Duration', 1e-3);
+    %     seq.addBlock(rf, gz);
+    %     seq.addBlock(gxPre, gzReph);
+    %     seq.addBlock(gx, adc);
+    %     [ok, error_report] = seq.checkTiming();
+    %     seq.setDefinition('FOV', [fov fov sliceThickness]);
+    %     seq.setDefinition('Name', 'gre1line');
+    %     seq.write('gre1line.seq');
     %
-    % Kelvin Layton <kelvin.layton@uniklinik-freiburg.de>
-    % Maxim Zaitsev <maxim.zaitsev@uniklinik-freiburg.de>
+    %   SEE ALSO
+    %     mr.opts, mr.makeTrapezoid, mr.makeAdc, mr.makeSincPulse,
+    %     mr.makeDelay, mr.calcDuration
+    %     Complete worked sequences: the write*.m scripts under demoSeq/
+    %     and the file reading example demoUnsorted/demoRead.m
+    %
+    %   Kelvin Layton <kelvin.layton@uniklinik-freiburg.de>
+    %   Maxim Zaitsev <maxim.zaitsev@uniklinik-freiburg.de>
 
     % Private properties
     %
