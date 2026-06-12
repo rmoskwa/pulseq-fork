@@ -1,19 +1,89 @@
 function read(obj,filename,varargin)
-%READ Load sequence from file.
-%   READ(seqObj, filename, ...) Read the given filename and load sequence
-%   data into sequence object.
+%read Load a sequence from a Pulseq .seq file.
 %
-%   optional parwameter 'detectRFuse' can be given to let the function
-%   infer the currently missing flags concerning the intended use of the RF
-%   pulses (excitation, refocusing, etc). These are important for the
-%   k-space trajectory calculation
+%   PURPOSE
+%     Parses a text .seq file in the open Pulseq format and loads it into
+%     the sequence object, replacing ALL previous content. Files written
+%     by older format revisions (1.2.0 and above) are upgraded in memory
+%     to the current internal representation (missing fields such as the
+%     RF center and gradient first/last values are recomputed).
 %
-%   Examples:
-%   Load the sequence defined in gre.seq in my_sequences directory
+%   SIGNATURES
+%     seq.read(filename)
+%     seq.read(filename, 'detectRFuse')
 %
-%       read(seqObj,'my_sequences/gre.seq')
+%   INPUTS
+%     filename       [required]  char, path of the .seq file to load.
+%     'detectRFuse'  [optional]  char flag, only relevant for files of
+%                    format revisions before 1.5.0, which do not store
+%                    the RF pulse 'use'. Applies a heuristic to classify
+%                    each RF pulse: flip angle <= 90 degrees ->
+%                    'excitation'; longer than 6 ms at approximately
+%                    -3.45 ppm off-resonance (using B0/gamma of the
+%                    CONSTRUCTOR system) -> 'saturation'; otherwise
+%                    'refocusing'. Without the flag such pulses load as
+%                    'undefined', which breaks the excitation/refocusing
+%                    bookkeeping of the k-space calculation
+%                    (calculateKspacePP). For 1.5.0+ files the flag is
+%                    ignored with a warning ('Option ''detectRFuse'' is
+%                    not supported for file format version 1.5.0 and
+%                    above': the use is stored in the file).
 %
-% See also  write
+%   OUTPUT
+%     none: the sequence object is replaced in place.
+%
+%   SIDE EFFECTS
+%     - All blocks, event libraries and definitions previously held by
+%       the object are discarded and replaced by the file content.
+%     - The raster-time properties (gradRasterTime, rfRasterTime,
+%       adcRasterTime, blockDurationRaster) are overwritten from the
+%       file's [DEFINITIONS]. The remaining system limits in seq.sys
+%       (maxGrad, maxSlew, dead times, B0, ...) are NOT stored in the
+%       file format and keep their values from the constructor: pass a
+%       matching mr.opts system when constructing the object if you plan
+%       to run seq.checkTiming or seq.calcPNS on the loaded sequence.
+%     - A [SIGNATURE] section is stored in signatureType/signatureValue
+%       (signatureFile becomes 'Text'). The hash is NOT verified against
+%       the file content.
+%     - Rotation-extension quaternions are normalized on load.
+%
+%   ERRORS  (messages quoted with their literal source spellings)
+%     - 'filed to open file ''%s''': file does not exist or cannot be
+%       opened
+%     - 'Unsupported version_major %d': file major version differs from
+%       the toolbox major version
+%     - 'Unsupported version %d.%d.%d, only file format revision 1.2.0
+%       and above are supported'
+%     - 'Pulseq file MUST include [VERSION] section prior to [BLOCKS]
+%       section'
+%     - 'Required definitions ... are missing in the file': a 1.4.0+
+%       file lacks one of the raster-time definitions
+%     - 'Pulseq file revision 1.4.0 and above MUST NOT contain the
+%       [DELAYS] section'
+%     - 'Unknown section code: %s': unrecognized [SECTION] in the file
+%
+%   NOTES
+%     - Loading a pre-1.3.1 file produces the warning 'Loading older
+%       Pulseq format file ... some code may function not as expected';
+%       unknown extension specifications are skipped with the warning
+%       'Ignoring unknown extension ...'.
+%     - Round trips through write/read are not bit-exact: values are
+%       quantized to the decimal precision of the file format (and
+%       delays to whole microseconds), so reconstructed events agree to
+%       roughly single-float precision with the originals.
+%     - read populates the object from the file as-is and performs no
+%       timing validation; run seq.checkTiming afterwards if the file
+%       comes from an untrusted generator.
+%
+%   EXAMPLE
+%     seq = mr.Sequence(mr.opts());          % system limits for checks
+%     seq.read('gre.seq');
+%     [total, nBlocks] = seq.duration();
+%     fprintf('%d blocks, %g s total\n', nBlocks, total);
+%
+%   SEE ALSO
+%     mr.Sequence.write, mr.Sequence.readBinary, mr.Sequence.getBlock,
+%     mr.Sequence.checkTiming
 
 detectRFuse=false;
 if ~isempty(varargin) && ~isempty(strfind(varargin{:},'detectRFuse'))
