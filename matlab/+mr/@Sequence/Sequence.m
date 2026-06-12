@@ -580,19 +580,143 @@ classdef Sequence < handle
 
         function addBlock(obj,varargin)
             %addBlock Add a new block to the sequence.
-            %   addBlock(obj, blockStruct) Adds a sequence block with
-            %   provided as a block struture
             %
-            %   addBlock(obj, e1, e2, ...) Adds a block with multiple
-            %   events e1, e2, etc.
+            %   PURPOSE
+            %     Appends one block of simultaneously played events to the
+            %     end of the sequence. A block is the basic execution unit
+            %     of a Pulseq sequence: all events in it start together at
+            %     the block start (each shifted by its own .delay) and the
+            %     next block starts when the current block ends. Events are
+            %     created with the mr.make* functions. addBlock is
+            %     equivalent to setBlock at index length(seq.blockEvents)+1
+            %     and shares all validation and storage rules with setBlock.
             %
-            %   addBlock(obj, duration, e1, e2, ...) Create a new block
-            %   with the given predefined duration populated with events
-            %   e1, e2, etc. If the duration of any of the events exceeds
-            %   the desired duration an error will be thrown.
+            %   SIGNATURES
+            %     seq.addBlock(e1, e2, ...)            % block from events
+            %     seq.addBlock(duration, e1, e2, ...)  % require a block duration
+            %     seq.addBlock({e1, e2, ...})          % cell array, flattened
+            %     seq.addBlock(blockStruct)            % block struct, e.g. from getBlock
+            %     seq.addBlock(..., 'roundUpBlockDuration')
             %
-            %   See also  setBlock, makeAdc, makeTrapezoid, makeSincPulse
-            %setBlock(obj,size(obj.blockEvents,1)+1,varargin{:});
+            %     The forms may be mixed: events, cell arrays and block
+            %     structs can be combined in one call. At most one numeric
+            %     duration argument is allowed.
+            %
+            %   INPUTS
+            %     e1, e2, ...  [required]  event structs created by the
+            %                  mr.make* functions. Accepted .type values:
+            %                  'rf', 'trap', 'grad', 'adc', 'delay',
+            %                  'trigger', 'output', 'labelset', 'labelinc',
+            %                  'softDelay', 'rfShim', 'rot3D'. Limits per
+            %                  block: one gradient per axis, one softDelay
+            %                  (only in an otherwise empty block with a
+            %                  nonzero duration), one rot3D. trigger,
+            %                  output and label events may also be passed
+            %                  as struct arrays.
+            %     duration     [optional]  seconds, requested block
+            %                  duration. The block is padded if the events
+            %                  are shorter; if any event is longer an error
+            %                  is raised.
+            %     'roundUpBlockDuration'  [optional]  char flag: round the
+            %                  block duration up to the next multiple of
+            %                  sys.blockDurationRaster. Without it the
+            %                  duration is stored as computed, which may be
+            %                  off-raster (caught later by checkTiming).
+            %
+            %   OUTPUT
+            %     none: the sequence object is modified in place.
+            %
+            %   SIDE EFFECTS
+            %     - seq.blockEvents and seq.blockDurations grow by one
+            %       entry. The block duration is the maximum of the events'
+            %       total durations: rf: delay+shape_dur+ringdownTime;
+            %       trap: delay+riseTime+flatTime+fallTime; grad: delay +
+            %       tt(end) rounded up to gradRasterTime; adc: delay +
+            %       numSamples*dwell + deadTime; delay: delay; trigger/
+            %       output: delay+duration. Label, softDelay, rfShim and
+            %       rot3D events do not contribute to the duration.
+            %     - Event data are copied into the internal compressed
+            %       libraries: changing a local event struct afterwards
+            %       does not affect blocks already added. Events carrying
+            %       an .id field (pre-registered with seq.register*Event)
+            %       are stored by that id without re-registration.
+            %     - The gradient-continuity bookkeeping (gradCheckData) is
+            %       updated with the end amplitudes of this block's
+            %       gradients.
+            %
+            %   ERRORS  (messages quoted with their literal source spellings)
+            %     - 'Trying to add more than one gradient per axis on axis
+            %       %s in block %d': two gradient events on the same channel
+            %     - 'More than one numeric parameter given to setBlock()':
+            %       two or more numeric duration arguments
+            %     - 'Attempting to add an unknown event to the block.':
+            %       event struct with an unrecognized .type
+            %     - 'Required block duration is %g s but actuall block
+            %       duration is %g s': an event outlasts the requested
+            %       duration argument
+            %     - 'First gradient in the the first block has to start at
+            %       0.': block 1 contains a gradient with nonzero initial
+            %       amplitude
+            %     - 'Error in block %d: No delay allowed for gradients
+            %       which start with a non-zero amplitude'
+            %     - 'Error in block %d on gradient axis %d: Two consecutive
+            %       gradients need to have the same amplitude at the
+            %       connection point': gradient starts at a nonzero value
+            %       that differs from the previous block's end value
+            %     - 'Error in block %d on gradient axis %d: previous block
+            %       ended with non-zero amplitude but the current block has
+            %       no compatible gradient.'
+            %     - 'Error in block %d: A gradient that doesn't end at zero
+            %       needs to be aligned to the block boundary': nonzero end
+            %       amplitude but the gradient ends before the block does
+            %     - 'Only one ''softDelay'' extension event can be added
+            %       per block'
+            %     - 'Soft delay extension can only be used in conjunstion
+            %       with blocks of non-zero duration': softDelay alone
+            %       without a duration argument
+            %     - 'Soft delay extension can only be used in empty blocks
+            %       (blocks containing no conventional events such as RF,
+            %       adc or gradients).'
+            %     - 'Only one ''rotation'' extension event can be added per
+            %       block': two rot3D (mr.makeRotation) events
+            %
+            %   NOTES
+            %     - A second RF or ADC event in the same block silently
+            %       REPLACES the first: only gradients have a one-per-axis
+            %       check. No error or warning is raised.
+            %     - Unrecognized non-struct arguments (e.g. a misspelled
+            %       char flag) only produce the warning 'Unknown parameter
+            %       passed to block %d' and are otherwise ignored.
+            %     - Nonzero gradient amplitudes at block boundaries are
+            %       detected with the tolerance sys.maxSlew*gradRasterTime
+            %       (one raster period of slewing). Gradients that start
+            %       nonzero must have no delay and match the previous
+            %       block's end amplitude; gradients that end nonzero must
+            %       end exactly at the block boundary.
+            %
+            %   EXAMPLE
+            %     sys = mr.opts('MaxGrad', 22, 'GradUnit', 'mT/m', ...
+            %                   'MaxSlew', 120, 'SlewUnit', 'T/m/s', ...
+            %                   'rfRingdownTime', 20e-6, 'rfDeadTime', 100e-6, ...
+            %                   'adcDeadTime', 10e-6);
+            %     seq = mr.Sequence(sys);
+            %     fov = 256e-3; Nx = 128; sliceThickness = 3e-3;
+            %     [rf, gz] = mr.makeSincPulse(10*pi/180, sys, 'Duration', 3e-3, ...
+            %         'SliceThickness', sliceThickness, 'use', 'excitation');
+            %     deltak = 1/fov;
+            %     gx = mr.makeTrapezoid('x', sys, 'FlatArea', Nx*deltak, 'FlatTime', 3.2e-3);
+            %     adc = mr.makeAdc(Nx, sys, 'Duration', gx.flatTime, 'Delay', gx.riseTime);
+            %     gxPre = mr.makeTrapezoid('x', sys, 'Area', -gx.area/2, 'Duration', 1e-3);
+            %     gzReph = mr.makeTrapezoid('z', sys, 'Area', -gz.area/2, 'Duration', 1e-3);
+            %     seq.addBlock(rf, gz);              % RF and slice-select gradient
+            %     seq.addBlock(gxPre, gzReph);       % prephaser and rephaser in parallel
+            %     seq.addBlock(gx, adc);             % readout
+            %     seq.addBlock(mr.makeDelay(5e-3));  % pure delay block
+            %     seq.addBlock(10e-3, mr.makeTrapezoid('x', sys, 'Area', 200)); % padded to 10 ms
+            %
+            %   SEE ALSO
+            %     mr.Sequence.setBlock, mr.Sequence.getBlock, mr.calcDuration,
+            %     mr.makeAdc, mr.makeTrapezoid, mr.makeSincPulse, mr.makeDelay
             setBlock(obj,length(obj.blockEvents)+1,varargin{:});
         end
 
