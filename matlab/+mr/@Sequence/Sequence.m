@@ -361,13 +361,98 @@ classdef Sequence < handle
         end
 
         function [is_ok, errorReport]=checkTiming(obj)
-            % checkTiming()
-            %     Checks timing (and some other parameters) of all blocks
-            %     and objects in the sequence optionally returns a detailed
-            %     error log as cell array of strings. This function also
-            %     modifies the sequence object by adding the field
-            %     "TotalDuration" to sequence definitions
+            %checkTiming Check timing and consistency of all blocks in the sequence.
             %
+            %   PURPOSE
+            %     Validates the assembled sequence against the system
+            %     limits in seq.sys: per-event raster and delay checks
+            %     (delegated to the standalone mr.checkTiming, see its
+            %     help), plus sequence-level checks that individual events
+            %     cannot see: block-duration raster alignment, RF/ADC dead
+            %     times and frequency-offset limits, cross-block continuity
+            %     of shaped gradients, and soft-delay consistency. Call it
+            %     after assembling all blocks and before seq.write; this is
+            %     also what catches gradient-continuity breaks introduced
+            %     by setBlock block replacement.
+            %
+            %   SIGNATURES
+            %     [ok, errorReport] = seq.checkTiming()
+            %
+            %   INPUTS
+            %     none
+            %
+            %   OUTPUT
+            %     ok           logical, true if all checks passed
+            %     errorReport  cell array of char strings, one entry per
+            %                  failing block (entries start with
+            %                  '   Block:N') plus possibly a TotalDuration
+            %                  entry. The entries end in a LITERAL
+            %                  backslash-n escape sequence rather than a
+            %                  newline character: they are meant to be
+            %                  printed with fprintf([errorReport{:}]),
+            %                  which interprets the escapes (see EXAMPLE).
+            %
+            %   SIDE EFFECTS
+            %     - Always sets the 'TotalDuration' definition (seconds,
+            %       sum of all block durations), creating or silently
+            %       updating it. If a DIFFERENT value was already present,
+            %       the report gains a 'TotalDuration definition of ...s
+            %       was present in the sequence, but was incorrect. It is
+            %       now ...s' entry and ok=false; since the value is
+            %       corrected in the same call, a second checkTiming then
+            %       passes.
+            %
+            %   NOTES
+            %     The sequence-level checks and their report messages:
+            %     - block duration must be a multiple of
+            %       sys.blockDurationRaster (relative tolerance 1e-6):
+            %       'block duration is not aligned to the
+            %       blockDurationRaster'
+            %     - RF: delay >= rf.deadTime; pulse end + ringdownTime must
+            %       fit within the block; |freqOffset|, the freqPPM
+            %       equivalent (freqPPM*1e-6*sys.gamma) and their sum must
+            %       each stay within sys.maxFreqOffset
+            %     - ADC: delay >= sys.adcDeadTime; sampling end +
+            %       adcDeadTime must fit within the block; dwell must be an
+            %       integer multiple of sys.adcRasterTime (relative
+            %       tolerance 1e-10); numSamples must be an integer
+            %       multiple of sys.adcSamplesDivisor (default 4)
+            %     - shaped gradients (type 'grad'; trapezoids always start
+            %       and end at zero and are exempt): a gradient starting at
+            %       a nonzero value must have no delay and match the
+            %       previous block's end value within 1 Hz/m (tolerance of
+            %       the library compression); a gradient ending at a
+            %       nonzero value must last until the block boundary; a
+            %       nonzero end value must be consumed by the next block
+            %       with nonzero duration ('...are not continued here');
+            %       the last block must ramp to 0 ('gradients do not ramp
+            %       to 0 at the end of the sequence')
+            %     - soft delays sharing a numeric ID must derive consistent
+            %       default durations from their blocks (tolerance 1e-7 s)
+            %       and carry the same hint
+            %     - the checks for a softDelay factor of 0 and for an
+            %       inconsistency between the stored block duration and the
+            %       block content are defensive: these states cannot be
+            %       produced through mr.makeSoftDelay/addBlock
+            %     - calling checkTiming on an EMPTY sequence (0 blocks)
+            %       fails with MATLAB:UndefinedFunction ('Unrecognized
+            %       function or variable ''ev''') instead of returning
+            %       ok=true
+            %
+            %   EXAMPLE
+            %     % the standard post-assembly check (all demo sequences)
+            %     [ok, error_report] = seq.checkTiming();
+            %     if (ok)
+            %         fprintf('Timing check passed successfully\n');
+            %     else
+            %         fprintf('Timing check failed! Error listing follows:\n');
+            %         fprintf([error_report{:}]);
+            %         fprintf('\n');
+            %     end
+            %
+            %   SEE ALSO
+            %     mr.checkTiming, mr.Sequence.addBlock, mr.Sequence.write,
+            %     mr.Sequence.testReport, mr.opts
 
             % Loop over blocks and gather statistics
             numBlocks = length(obj.blockEvents);
