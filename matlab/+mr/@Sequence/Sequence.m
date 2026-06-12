@@ -185,6 +185,55 @@ classdef Sequence < handle
     methods
 
         function obj = Sequence(varargin)
+            %Sequence Construct an empty sequence object.
+            %
+            %   PURPOSE
+            %     Creates an empty mr.Sequence container bound to a set of
+            %     system limits. Blocks are subsequently appended with
+            %     seq.addBlock; see help mr.Sequence for the overall
+            %     lifecycle and the list of methods.
+            %
+            %   SIGNATURES
+            %     seq = mr.Sequence()      % system limits from mr.opts() defaults
+            %     seq = mr.Sequence(sys)   % explicit system limits struct
+            %
+            %   INPUTS
+            %     sys  [optional]  struct of system limits and raster times as
+            %                      returned by mr.opts. Default: mr.opts(),
+            %                      i.e. the built-in default limits or the
+            %                      session-wide defaults set with
+            %                      mr.opts('setAsDefault', true).
+            %
+            %   OUTPUT
+            %     seq  mr.Sequence handle object, an empty sequence:
+            %       0 blocks, all internal event libraries empty;
+            %       .sys and the raster-time properties (seconds) copied
+            %        from sys;
+            %       .definitions preset with the four raster-time entries
+            %        GradientRasterTime, RadiofrequencyRasterTime,
+            %        AdcRasterTime, BlockDurationRaster (seconds);
+            %       .version_major/.version_minor/.version_revision set to
+            %        the mr package version (written to the .seq file header
+            %        by seq.write).
+            %
+            %   NOTES
+            %     - The constructor performs no input validation. Arguments
+            %       after the first are silently ignored. A sys that is not
+            %       a struct fails with MATLAB:structAssToNonStruct; a
+            %       hand-built struct missing a required field fails with
+            %       MATLAB:nonExistentField on the first missing field
+            %       (rfRasterTime). Build sys with mr.opts.
+            %     - If sys.flag_trid is missing or empty it is set to true,
+            %       then coerced to logical. When false, the sequence
+            %       ignores seq.addTRID() calls.
+            %
+            %   EXAMPLE
+            %     sys = mr.opts('MaxGrad', 22, 'GradUnit', 'mT/m', ...
+            %                   'MaxSlew', 120, 'SlewUnit', 'T/m/s');
+            %     seq = mr.Sequence(sys);
+            %
+            %   SEE ALSO
+            %     mr.Sequence, mr.opts, mr.Sequence.addBlock, mr.Sequence.write
             [obj.version_major, obj.version_minor, obj.version_revision] = mr.aux.version();
             % version minor 3 will now support control events (8th column in the event table) mv4 supports/expects timing vectors for arbitrary grads
             obj.definitions = containers.Map();
