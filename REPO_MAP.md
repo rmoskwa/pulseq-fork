@@ -1,6 +1,10 @@
 # Pulseq repository map
 
-Discovery layer for AI assistants working with the documented Pulseq tree. Authoritative per-function detail lives in the structured help block
+Discovery layer for AI assistants working with the documented Pulseq tree.
+Generated from branch `docs/help-blocks-batch2` (base: upstream master 8edbf48
+plus all help-block commits), 2026-06-12. Local working document: do not
+stage or commit; re-export together with the vendored snapshot when docs
+change. Authoritative per-function detail lives in the structured help block
 at the top of each `.m` file, not here.
 
 ## What Pulseq is
@@ -27,6 +31,41 @@ interpreter software runs on real scanners (Siemens, GE, etc.).
 | `tests/` | Per-function MATLAB unit tests (`testMakeAdc.m`, ...). Useful to cross-check behavior claims. |
 | `src/`, `doc/` | C++ sources and Doxygen config (not relevant to MATLAB sequence writing). |
 
+## How a sequence is built (lifecycle)
+
+1. `sys = mr.opts(...)` - define hardware limits and raster times once.
+2. `seq = mr.Sequence(sys)` - create the (handle-class) sequence object.
+3. Create events: `mr.makeSincPulse`, `mr.makeTrapezoid`, `mr.makeAdc`, ...
+   always passing `sys`.
+4. `seq.addBlock(...)` - events passed together execute simultaneously in
+   one block; blocks execute strictly in sequence.
+5. `seq.checkTiming()` - validate raster alignment and durations.
+6. `seq.setDefinition('FOV', ...)`, `'Name'`, etc., then `seq.write('out.seq')`.
+7. Inspect with `seq.plot()`, `seq.calculateKspacePP()`, `seq.testReport()`.
+
+Minimal skeleton (2D GRE, one line per concept):
+
+```matlab
+sys  = mr.opts('MaxGrad',28,'GradUnit','mT/m','MaxSlew',150,'SlewUnit','T/m/s', ...
+               'rfRingdownTime',20e-6,'rfDeadTime',100e-6,'adcDeadTime',10e-6);
+seq  = mr.Sequence(sys);
+fov  = 256e-3; Nx = 256; Ny = 256; deltak = 1/fov;
+[rf, gz]  = mr.makeSincPulse(pi/12,'Duration',1e-3,'SliceThickness',5e-3, ...
+                             'apodization',0.5,'timeBwProduct',4, ...
+                             'use','excitation','system',sys);
+gx    = mr.makeTrapezoid('x','FlatArea',Nx*deltak,'FlatTime',3.2e-3,'system',sys);
+adc   = mr.makeAdc(Nx,'Duration',gx.flatTime,'Delay',gx.riseTime,'system',sys);
+gxPre = mr.makeTrapezoid('x','Area',-gx.area/2,'Duration',1e-3,'system',sys);
+gzReph= mr.makeTrapezoid('z','Area',-gz.area/2,'Duration',1e-3,'system',sys);
+for i = 1:Ny
+    gyPre = mr.makeTrapezoid('y','Area',(i-Ny/2-1)*deltak,'Duration',1e-3,'system',sys);
+    seq.addBlock(rf, gz);
+    seq.addBlock(gxPre, gyPre, gzReph);
+    seq.addBlock(gx, adc);
+end
+[ok, err] = seq.checkTiming(); assert(ok, [err{:}]);
+seq.write('gre.seq');
+```
 
 ## Unit and timing conventions (CRITICAL)
 
@@ -43,6 +82,12 @@ in "gamma-normalized" units:
 | Frequency offsets | Hz | plus ppm variants (`freqPPM`, `phasePPM`). |
 | k-space | 1/m | `deltak = 1/fov`. |
 | gamma | Hz/T | default 42576000 (1H); configurable in `mr.opts`. |
+
+Raster times (defaults from `mr.opts`; all events must align to these or
+`checkTiming` fails): gradients 10 us (`gradRasterTime`), RF 1 us
+(`rfRasterTime`), ADC 100 ns (`adcRasterTime`), block durations 10 us
+(`blockDurationRaster`). Default limits: maxGrad 40 mT/m, maxSlew 170 T/m/s,
+maxB1 20 uT, B0 1.5 T (all stored internally in Hz-based units).
 
 ## Function index: `+mr` package
 
@@ -197,3 +242,29 @@ Per-function detail is in each NOTES section; these patterns recur:
 8. **Struct field order matters for docs/tests:** OUTPUT sections list
    fields in exact `fieldnames()` order, which is assignment order at
    runtime, not source-reading order.
+
+## Help block template (what each function's docs contain)
+
+Every documented function's help comment follows this section order, so a
+parser/agent can rely on it: H1 line; PURPOSE; SIGNATURES (every legal
+calling form); INPUTS (with `[required]` / `[optional]` / `[name/value]`
+tags, units inline); OUTPUT (struct fields in exact `fieldnames()` order,
+units inline); ERRORS (only errors actually raised in source, quoted
+literally); SIDE EFFECTS (if any); NOTES (verified gotchas, silent value
+bumps); EXAMPLE (runnable, MATLAB-verified); SEE ALSO. Access via
+`help mr.<name>` or read the file top directly.
+
+## Documentation status
+
+- All ~44 public `+mr` functions: documented and MATLAB-verified.
+- `mr.Sequence`: class header + the 13 methods listed above; second-pass
+  methods pending (see list above).
+- Not documented (deliberate): `@EventLibrary`, `@TransformFOV`, `+aux`
+  internals, `+Siemens/readasc`, `mr.verifyFileSignature` (exists upstream
+  only, pending rebase).
+- Some help blocks document FIXED behavior whose fixes are on local
+  `fix/*` branches not yet merged upstream (see PROGRESS.md "HOLD" notes):
+  affected areas include the RF constructors' 4th output (`rfDelay`),
+  `mr.align`, `makeHexagonGradientArea` input validation, `calcRamp`, and
+  `getBlock` RF-shim phase round-trip. When using the documented tree,
+  prefer the batch2/fix worktrees over upstream for these behaviors.
